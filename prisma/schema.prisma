@@ -1,0 +1,284 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum AdminRole {
+  SUPER_ADMIN
+  ADMIN
+  HR
+}
+
+enum AttendanceStatus {
+  PRESENT
+  ABSENT
+  LATE
+  HALF_DAY
+  LEAVE
+  HOLIDAY
+  WORKING
+}
+
+enum EventType {
+  CHECK_IN
+  CHECK_OUT
+  BREAK_START
+  BREAK_END
+}
+
+enum VerifyStatus {
+  VERIFIED
+  OUTSIDE_RADIUS
+  MANUAL
+  FAILED
+}
+
+enum LeaveStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum Platform {
+  ANDROID
+  IOS
+}
+
+model Admin {
+  id           String        @id @default(uuid())
+  name         String
+  email        String        @unique
+  passwordHash String
+  role         AdminRole     @default(ADMIN)
+  active       Boolean       @default(true)
+  // Scope: empty list = all offices (SUPER_ADMIN); otherwise restricted
+  offices      Office[]      @relation("AdminOffices")
+  auditLogs    AuditLog[]
+  notifications Notification[]
+  createdAt    DateTime      @default(now())
+}
+
+model Department {
+  id        String     @id @default(uuid())
+  name      String     @unique
+  employees Employee[]
+}
+
+model Employee {
+  id            String               @id @default(uuid())
+  employeeCode  String               @unique // e.g. RVA0001
+  name          String
+  email         String?
+  phone         String?
+  designation   String?
+  photoUrl      String?
+  active        Boolean              @default(true)
+  departmentId  String?
+  department    Department?          @relation(fields: [departmentId], references: [id])
+  officeId      String?
+  office        Office?              @relation(fields: [officeId], references: [id])
+  shiftId       String?
+  shift         Shift?               @relation(fields: [shiftId], references: [id])
+  credential    EmployeeCredential?
+  records       AttendanceRecord[]
+  events        AttendanceEvent[]
+  leaves        LeaveRequest[]
+  devices       DeviceRegistration[]
+  notifications Notification[]
+  joinedAt      DateTime             @default(now())
+  createdAt     DateTime             @default(now())
+}
+
+model EmployeeCredential {
+  id                 String   @id @default(uuid())
+  employeeId         String   @unique
+  employee           Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  passwordHash       String
+  mustChangePassword Boolean  @default(true)
+  tokenVersion       Int      @default(0) // bump to invalidate sessions
+  updatedAt          DateTime @updatedAt
+}
+
+model Office {
+  id           String             @id @default(uuid())
+  name         String
+  address      String?
+  timezone     String             @default("Asia/Kolkata")
+  active       Boolean            @default(true)
+  geofence     OfficeGeofence?
+  employees    Employee[]
+  shifts       Shift[]
+  admins       Admin[]            @relation("AdminOffices")
+  records      AttendanceRecord[]
+  createdAt    DateTime           @default(now())
+}
+
+model OfficeGeofence {
+  id        String @id @default(uuid())
+  officeId  String @unique
+  office    Office @relation(fields: [officeId], references: [id], onDelete: Cascade)
+  latitude  Float
+  longitude Float
+  radiusM   Int    @default(150)
+}
+
+model Shift {
+  id                 String     @id @default(uuid())
+  name               String
+  officeId           String?
+  office             Office?    @relation(fields: [officeId], references: [id])
+  officeOpen         String     @default("09:00") // HH:mm
+  officeClose        String     @default("18:00")
+  startTime          String     @default("09:30")
+  endTime            String     @default("18:30")
+  graceMinutes       Int        @default(10)
+  lateAfterMinutes   Int        @default(10)
+  breakMinutes       Int        @default(60)
+  minWorkMinutes     Int        @default(480)
+  halfDayMinutes     Int        @default(240)
+  overtimeAfterMin   Int        @default(540)
+  weeklyOffDays      Int[]      @default([0]) // 0=Sun..6=Sat
+  exitDelayMinutes   Int        @default(15) // geofence exit grace before check-out prompt
+  checkoutSelfie     Boolean    @default(false)
+  allowManual        Boolean    @default(true)
+  employees          Employee[]
+}
+
+model AttendanceRecord {
+  id            String            @id @default(uuid())
+  employeeId    String
+  employee      Employee          @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  officeId      String?
+  office        Office?           @relation(fields: [officeId], references: [id])
+  date          DateTime          @db.Date // office-local date
+  status        AttendanceStatus  @default(WORKING)
+  checkIn       DateTime?
+  checkOut      DateTime?
+  workMinutes   Int               @default(0)
+  breakMinutes  Int               @default(0)
+  lateMinutes   Int               @default(0)
+  overtimeMin   Int               @default(0)
+  verifyStatus  VerifyStatus?
+  events        AttendanceEvent[]
+
+  @@unique([employeeId, date])
+  @@index([date])
+}
+
+model AttendanceEvent {
+  id          String            @id @default(uuid())
+  recordId    String
+  record      AttendanceRecord  @relation(fields: [recordId], references: [id], onDelete: Cascade)
+  employeeId  String
+  employee    Employee          @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  type        EventType
+  at          DateTime          @default(now())
+  latitude    Float?
+  longitude   Float?
+  distanceM   Float?
+  verify      VerifyStatus
+  source      String            @default("app") // app | geofence | manual
+  clientId    String?           @unique // idempotency key from device
+  photo       AttendancePhoto?
+}
+
+model AttendancePhoto {
+  id        String          @id @default(uuid())
+  eventId   String          @unique
+  event     AttendanceEvent @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  path      String          // private storage path, never public
+  expiresAt DateTime?
+  deleted   Boolean         @default(false)
+  createdAt DateTime        @default(now())
+}
+
+model LeaveType {
+  id       String         @id @default(uuid())
+  name     String         @unique
+  daysYear Int            @default(12)
+  requests LeaveRequest[]
+}
+
+model LeaveRequest {
+  id          String      @id @default(uuid())
+  employeeId  String
+  employee    Employee    @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  leaveTypeId String
+  leaveType   LeaveType   @relation(fields: [leaveTypeId], references: [id])
+  fromDate    DateTime    @db.Date
+  toDate      DateTime    @db.Date
+  reason      String?
+  status      LeaveStatus @default(PENDING)
+  decidedBy   String?
+  decidedAt   DateTime?
+  createdAt   DateTime    @default(now())
+}
+
+model Holiday {
+  id   String   @id @default(uuid())
+  name String
+  date DateTime @unique @db.Date
+}
+
+model Notification {
+  id         String    @id @default(uuid())
+  employeeId String?
+  employee   Employee? @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  adminId    String?
+  admin      Admin?    @relation(fields: [adminId], references: [id], onDelete: Cascade)
+  forAdmins  Boolean   @default(false)
+  type       String
+  title      String
+  body       String
+  read       Boolean   @default(false)
+  createdAt  DateTime  @default(now())
+
+  @@index([employeeId, createdAt])
+}
+
+model AuditLog {
+  id        String   @id @default(uuid())
+  adminId   String?
+  admin     Admin?   @relation(fields: [adminId], references: [id])
+  actor     String   // "admin:<id>" | "employee:<id>" | "system"
+  action    String
+  target    String?
+  meta      Json?
+  createdAt DateTime @default(now())
+}
+
+model DeviceRegistration {
+  id         String   @id @default(uuid())
+  employeeId String
+  employee   Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  deviceId   String
+  platform   Platform
+  fcmToken   String?
+  appVersion String?
+  lastSeen   DateTime @default(now())
+
+  @@unique([employeeId, deviceId])
+}
+
+model AppRelease {
+  id           String   @id @default(uuid())
+  platform     Platform
+  version      String   // semver, e.g. 1.2.0
+  buildNumber  Int
+  filePath     String?  // APK on server
+  storeUrl     String?  // TestFlight / App Store link for iOS
+  notes        String?
+  mandatory    Boolean  @default(false)
+  createdAt    DateTime @default(now())
+
+  @@unique([platform, buildNumber])
+}
+
+model Setting {
+  key   String @id
+  value Json
+}

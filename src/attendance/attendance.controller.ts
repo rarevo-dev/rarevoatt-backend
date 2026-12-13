@@ -1,0 +1,121 @@
+import { Body, Controller, Get, NotFoundException, Param, Post, Query, Res, UploadedFile, UseInterceptors, ForbiddenException } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
+import { Response } from 'express';
+import * as path from 'path';
+import { EventType } from '@prisma/client';
+import { PrismaService } from '../common/prisma.service';
+import { Kind, Principal, User, employeeScope } from '../common/auth.guard';
+import { AttendanceService, UPLOAD_DIR } from './attendance.service';
+import { dateOnly, localParts } from '../common/time';
+import { audit } from '../common/audit';
+
+export function rangeFor(q: { range?: string; from?: string; to?: string }, tz = 'Asia/Kolkata') {
+  const today = dateOnly(localParts(new Date(), tz).date);
+  const d = (n: number) => new Date(+today + n * 864e5);
+  switch (q.range) {
+    case 'yesterday': return { gte: d(-1), lte: d(-1) };
+    case 'week': return { gte: d(-((today.getUTCDay() + 6) % 7)), lte: today };
+    case 'month': return { gte: new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), 1)), lte: today };
+    case 'custom': return { gte: dateOnly(q.from!), lte: dateOnly(q.to!) };
+    default: return { gte: today, lte: today };
+  }
+}
+
+/** Employee mobile endpoints */
+@Kind('employee') @Controller('me/attendance')
+export class MyAttendanceController {
+  constructor(private svc: AttendanceService, private prisma: PrismaService) {}
+
+  @Post('punch') @UseInterceptors(FileInterceptor('photo', { limits: { fileSize: 6 * 1024 * 1024 } }))
+  punch(@User() u: Principal, @UploadedFile() photo: Express.Multer.File, @Body() b: any) {
+    return this.svc.punch(u.id, { type: b.type as EventType, latitude: b.latitude != null ? +b.latitude : undefined, longitude: b.longitude != null ? +b.longitude : undefined, clientId: b.clientId, source: b.source === 'geofence' ? 'geofence' : 'app', photo });
+  }
+
+  @Get('today')
+  async today(@User() u: Principal) {
+    const e = await this.prisma.employee.findUniqueOrThrow({ where: { id: u.id }, include: { office: { include: { geofence: true } }, shift: true } });
+    const tz = e.office?.timezone || 'Asia/Kolkata';
+    const record = await this.prisma.attendanceRecord.findUnique({ where: { employeeId_date: { employeeId: u.id, date: dateOnly(localParts(new Date(), tz).date) } }, include: { events: { orderBy: { at: 'asc' } } } });
+    // Geofence config for the device's native geofencing
+    return { record, office: e.office && { id: e.office.id, name: e.office.name, timezone: tz, latitude: e.office.geofence?.latitude, longitude: e.office.geofence?.longitude, radiusM: e.office.geofence?.radiusM }, shift: e.shift };
+  }
+
+  @Get('calendar')
+  calendar(@User() u: Principal, @Query('month') month: string) {
+    return calendarFor(this.prisma, u.id, month);
+  }
+
+  @Get('history')
+  history(@User() u: Principal) {
+    return this.prisma.attendanceRecord.findMany({ where: { employeeId: u.id }, orderBy: { date: 'desc' }, take: 30 });
+  }
+}
+
+export async function calendarFor(prisma: PrismaService, employeeId: string, month: string) {
+  const [y, m] = (month || new Date().toISOString().slice(0, 7)).split('-').map(Number);
+  const from = new Date(Date.UTC(y, m - 1, 1)), to = new Date(Date.UTC(y, m, 0));
+  const [records, holidays, leaves] = await Promise.all([
+    prisma.attendanceRecord.findMany({ where: { employeeId, date: { gte: from, lte: to } }, include: { events: { select: { type: true, at: true, verify: true, photo: { select: { id: true, deleted: true } } } } } }),
+    prisma.holiday.findMany({ where: { date: { gte: from, lte: to } } }),
+    prisma.leaveRequest.findMany({ where: { employeeId, status: 'APPROVED', fromDate: { lte: to }, toDate: { gte: from } }, include: { leaveType: true } }),
+  ]);
+  return { month: `${y}-${String(m).padStart(2, '0')}`, records, holidays, leaves };
+}
+
+/** Admin endpoints */
+@Kind('admin') @Controller('attendance')
+export class AttendanceController {
+  constructor(private svc: AttendanceService, private prisma: PrismaService) {}
+
+  @Get('live')
+  async live(@User() u: Principal) {
+    const today = dateOnly(localParts(new Date(), 'Asia/Kolkata').date);
+    const emps = await this.prisma.employee.findMany({
+      where: { active: true, ...employeeScope(u) },
+      include: { office: { select: { name: true } }, records: { where: { date: today } } },
+      orderBy: { name: 'asc' },
+    });
+    return emps.map(e => ({ id: e.id, name: e.name, employeeCode: e.employeeCode, photoUrl: e.photoUrl, office: e.office?.name, record: e.records[0] || null }));
+  }
+
+  @Get('records')
+  records(@User() u: Principal, @Query() q: any) {
+    return this.prisma.attendanceRecord.findMany({
+      where: {
+        date: rangeFor(q),
+        status: q.status || undefined,
+        officeId: q.officeId || undefined,
+        employeeId: q.employeeId || undefined,
+        employee: { ...employeeScope(u), departmentId: q.departmentId || undefined },
+      },
+      include: { employee: { select: { name: true, employeeCode: true, department: { select: { name: true } } } }, office: { select: { name: true } }, events: { select: { id: true, type: true, at: true, verify: true, distanceM: true, photo: { select: { id: true, deleted: true } } } } },
+      orderBy: [{ date: 'desc' }, { checkIn: 'asc' }],
+      take: 1000,
+    });
+  }
+
+  @Get('calendar/:employeeId')
+  async calendar(@User() u: Principal, @Param('employeeId') id: string, @Query('month') month: string) {
+    if (!(await this.prisma.employee.findFirst({ where: { id, ...employeeScope(u) } }))) throw new NotFoundException();
+    return calendarFor(this.prisma, id, month);
+  }
+
+  /** Streams a private selfie; only for admins within scope. Token may be passed as ?token= for <img>. */
+  @Get('photo/:photoId')
+  async photo(@User() u: Principal, @Param('photoId') id: string, @Res() res: Response) {
+    const p = await this.prisma.attendancePhoto.findUnique({ where: { id }, include: { event: { include: { employee: true } } } });
+    if (!p || p.deleted) throw new NotFoundException();
+    if (u.kind === 'admin' && u.officeIds && !u.officeIds.includes(p.event.employee.officeId || '')) throw new ForbiddenException();
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    res.sendFile(path.join(UPLOAD_DIR, p.path));
+  }
+
+  /** Manual check-in/out by an admin (fallback). */
+  @Post('manual')
+  async manual(@User() u: Principal, @Body() b: { employeeId: string; type: EventType; at?: string }) {
+    if (!(await this.prisma.employee.findFirst({ where: { id: b.employeeId, ...employeeScope(u) } }))) throw new NotFoundException();
+    const r = await this.svc.punch(b.employeeId, { type: b.type, source: 'manual', at: b.at ? new Date(b.at) : undefined });
+    await audit(this.prisma, u, 'attendance.manual', b.employeeId, b);
+    return r;
+  }
+}
