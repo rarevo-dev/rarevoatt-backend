@@ -1,0 +1,42 @@
+# RarevoAtt production stack: Postgres + API + Admin, behind Caddy (automatic HTTPS).
+# Usage on the VPS:  cp .env.example .env  (fill in)  &&  docker compose up -d --build
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: rarevoatt
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_DB: rarevoatt
+    volumes: [pgdata:/var/lib/postgresql/data]
+
+  api:
+    build: ../                       # rarevoatt-backend
+    restart: unless-stopped
+    depends_on: [db]
+    environment:
+      DATABASE_URL: postgresql://rarevoatt:${DB_PASSWORD}@db:5432/rarevoatt
+      JWT_SECRET: ${JWT_SECRET}
+      RELEASE_TOKEN: ${RELEASE_TOKEN}
+      PUBLIC_API_URL: https://${DOMAIN}/api
+      CORS_ORIGIN: https://${DOMAIN}
+      UPLOAD_DIR: /data/uploads
+      PHOTO_RETENTION_DAYS: ${PHOTO_RETENTION_DAYS:-90}
+      FIREBASE_SERVICE_ACCOUNT_B64: ${FIREBASE_SERVICE_ACCOUNT_B64:-}
+      ADMIN_EMAIL: ${ADMIN_EMAIL}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+    volumes: [uploads:/data/uploads]
+
+  admin:
+    build: ../../rarevoatt-admin       # clone rarevoatt-admin next to rarevoatt-backend
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    environment: { DOMAIN: "${DOMAIN}" }
+    volumes: [./Caddyfile:/etc/caddy/Caddyfile:ro, caddy_data:/data, caddy_config:/config]
+    depends_on: [api, admin]
+
+volumes: { pgdata: {}, uploads: {}, caddy_data: {}, caddy_config: {} }
