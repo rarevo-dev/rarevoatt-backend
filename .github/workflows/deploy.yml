@@ -1,0 +1,24 @@
+name: Deploy to VPS
+
+# Every push to main rebuilds only the RarevoAtt api container on the VPS.
+# Other sites on the server are not touched. If the build fails, the old version keeps running.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency: { group: deploy-vps, cancel-in-progress: false }
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy
+        env:
+          KEY: ${{ secrets.VPS_SSH_KEY }}
+          KNOWN: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh && echo "$KEY" > ~/.ssh/id && chmod 600 ~/.ssh/id && echo "$KNOWN" > ~/.ssh/known_hosts
+          ssh -i ~/.ssh/id -p 7576 root@103.135.230.70 'set -e; cd /opt/rarevoatt; git -C rarevoatt-backend pull --ff-only; docker compose up -d --build api; docker image prune -f >/dev/null; sleep 10; docker compose ps api'
+      - name: Health check
+        run: curl -fsS --retry 6 --retry-delay 10 --retry-all-errors https://att.rarevoindia.com/api/app/latest >/dev/null && echo OK
