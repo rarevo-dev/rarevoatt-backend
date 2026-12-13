@@ -72,10 +72,30 @@ export class AttendanceController {
     const today = dateOnly(localParts(new Date(), 'Asia/Kolkata').date);
     const emps = await this.prisma.employee.findMany({
       where: { active: true, ...employeeScope(u) },
-      include: { office: { select: { name: true } }, records: { where: { date: today } } },
+      include: {
+        office: { select: { name: true } }, department: { select: { id: true, name: true } },
+        shift: { select: { startTime: true, endTime: true, minWorkMinutes: true, weeklyOffDays: true } },
+        records: { where: { date: today }, include: { events: { orderBy: { at: 'asc' }, select: { id: true, type: true, at: true, verify: true, distanceM: true, photo: { select: { id: true, deleted: true } } } } } },
+      },
       orderBy: { name: 'asc' },
     });
-    return emps.map(e => ({ id: e.id, name: e.name, employeeCode: e.employeeCode, photoUrl: e.photoUrl, office: e.office?.name, record: e.records[0] || null }));
+    return emps.map(e => ({ id: e.id, name: e.name, employeeCode: e.employeeCode, photoUrl: e.photoUrl, designation: e.designation, office: e.office?.name, department: e.department, shift: e.shift, record: e.records[0] || null }));
+  }
+
+  /** 7 days of records for every employee in scope, for the weekly tracking grid. */
+  @Get('week')
+  async week(@User() u: Principal, @Query('start') start: string, @Query('departmentId') departmentId?: string) {
+    const from = dateOnly(start || localParts(new Date(), 'Asia/Kolkata').date);
+    const to = new Date(+from + 6 * 864e5);
+    const [emps, holidays] = await Promise.all([
+      this.prisma.employee.findMany({
+        where: { active: true, ...employeeScope(u), departmentId: departmentId || undefined },
+        include: { department: { select: { name: true } }, shift: { select: { weeklyOffDays: true, minWorkMinutes: true } }, records: { where: { date: { gte: from, lte: to } } } },
+        orderBy: { name: 'asc' },
+      }),
+      this.prisma.holiday.findMany({ where: { date: { gte: from, lte: to } } }),
+    ]);
+    return { from, to, holidays, employees: emps.map(e => ({ id: e.id, name: e.name, employeeCode: e.employeeCode, photoUrl: e.photoUrl, department: e.department?.name, weeklyOffDays: e.shift?.weeklyOffDays ?? [0], minWorkMinutes: e.shift?.minWorkMinutes ?? 480, records: e.records })) };
   }
 
   @Get('records')
