@@ -1,4 +1,4 @@
-import { Body, Controller, Get, NotFoundException, Param, Patch, Post, Query } from '@nestjs/common';
+import { Body, Controller, Delete, Get, NotFoundException, Param, Patch, Post, Query } from '@nestjs/common';
 import * as bcrypt from 'bcryptjs';
 import { randomInt } from 'crypto';
 import { PrismaService } from '../common/prisma.service';
@@ -81,4 +81,8 @@ export class DepartmentsController {
   @Get() list() { return this.prisma.department.findMany({ orderBy: { name: 'asc' }, include: { _count: { select: { employees: true } } } }); }
   @Post() create(@Body() b: { name: string }) { return this.prisma.department.create({ data: { name: b.name } }); }
   @Patch(':id') update(@Param('id') id: string, @Body() b: { name: string }) { return this.prisma.department.update({ where: { id }, data: { name: b.name } }); }
+  @Delete(':id') async remove(@Param('id') id: string) {
+    await this.prisma.employee.updateMany({ where: { departmentId: id }, data: { departmentId: null } });
+    return this.prisma.department.delete({ where: { id } });
+  }
 }

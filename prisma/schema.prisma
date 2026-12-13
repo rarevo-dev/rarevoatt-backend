@@ -146,6 +146,8 @@ model Shift {
   exitDelayMinutes   Int        @default(15) // geofence exit grace before check-out prompt
   checkoutSelfie     Boolean    @default(false)
   allowManual        Boolean    @default(true)
+  verifyMethod       String     @default("EITHER") // SELFIE | BIOMETRIC | EITHER
+  autoArrivalTime    Boolean    @default(true)    // use the geofence arrival time as check-in time
   employees          Employee[]
 }
 
@@ -183,6 +185,8 @@ model AttendanceEvent {
   distanceM   Float?
   verify      VerifyStatus
   source      String            @default("app") // app | geofence | manual
+  method      String?           // selfie | biometric | manual
+  arrivedAt   DateTime?         // when the phone entered the office geofence
   clientId    String?           @unique // idempotency key from device
   photo       AttendancePhoto?
 }

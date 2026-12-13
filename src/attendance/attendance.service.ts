@@ -13,6 +13,7 @@ export const UPLOAD_DIR = process.env.UPLOAD_DIR || path.resolve('uploads');
 export interface PunchInput {
   type: EventType; latitude?: number; longitude?: number; clientId?: string; source?: 'app' | 'geofence' | 'manual';
   photo?: Express.Multer.File; at?: Date; manualBy?: string;
+  method?: 'selfie' | 'biometric'; arrivedAt?: Date;
 }
 
 @Injectable()
@@ -35,7 +36,12 @@ export class AttendanceService {
     if (!e.office?.geofence) throw new BadRequestException('No office location assigned. Contact your admin.');
     const shift = e.shift;
     const tz = e.office.timezone;
-    const now = inp.at || new Date();
+    let now = inp.at || new Date();
+    // Auto arrival time: use the moment the phone entered the office (max 3h ago) as the check-in time.
+    if (inp.type === 'CHECK_IN' && inp.arrivedAt && (shift?.autoArrivalTime ?? true)) {
+      const age = Date.now() - +inp.arrivedAt;
+      if (age > 0 && age < 3 * 3600e3) now = inp.arrivedAt;
+    }
     const local = localParts(now, tz);
     const date = dateOnly(local.date);
 
@@ -46,8 +52,16 @@ export class AttendanceService {
       if (inp.latitude == null || inp.longitude == null) throw new BadRequestException('Location is required');
       distanceM = haversineM(inp.latitude, inp.longitude, e.office.geofence.latitude, e.office.geofence.longitude);
       verify = distanceM <= e.office.geofence.radiusM ? VerifyStatus.VERIFIED : VerifyStatus.OUTSIDE_RADIUS;
-      const needPhoto = inp.type === 'CHECK_IN' || (inp.type === 'CHECK_OUT' && shift?.checkoutSelfie);
-      if (needPhoto && !inp.photo) throw new BadRequestException('A selfie is required');
+      // Verification: selfie, phone fingerprint/face, or either (per shift)
+      const vm = shift?.verifyMethod || 'EITHER';
+      const needsVerify = inp.type === 'CHECK_IN' || (inp.type === 'CHECK_OUT' && shift?.checkoutSelfie);
+      if (needsVerify) {
+        const method = inp.photo ? 'selfie' : inp.method;
+        if (vm === 'SELFIE' && method !== 'selfie') throw new BadRequestException('A selfie is required');
+        if (vm === 'BIOMETRIC' && method !== 'biometric') throw new BadRequestException('Fingerprint or face confirmation is required');
+        if (vm === 'EITHER' && !method) throw new BadRequestException('Confirm with fingerprint, face or a selfie');
+        inp.method = method as any;
+      }
       if (verify === VerifyStatus.OUTSIDE_RADIUS) {
         await this.notify.toAdmins('verification_failed', 'Attendance verification failed', `${e.name} (${e.employeeCode}) tried to ${inp.type === 'CHECK_IN' ? 'check in' : 'check out'} ${Math.round(distanceM)} m from ${e.office.name}.`);
         throw new BadRequestException(`You are ${Math.round(distanceM)} m from the office. You must be within ${e.office.geofence.radiusM} m.`);
@@ -71,7 +85,7 @@ export class AttendanceService {
     }
 
     const event = await this.prisma.attendanceEvent.create({
-      data: { recordId: record.id, employeeId, type: inp.type, at: now, latitude: inp.latitude, longitude: inp.longitude, distanceM, verify, source: inp.source || 'app', clientId: inp.clientId },
+      data: { recordId: record.id, employeeId, type: inp.type, at: now, method: inp.source === 'manual' ? 'manual' : inp.method, arrivedAt: inp.arrivedAt, latitude: inp.latitude, longitude: inp.longitude, distanceM, verify, source: inp.source || 'app', clientId: inp.clientId },
     });
     if (inp.photo) await this.savePhoto(event.id, inp.photo);
 

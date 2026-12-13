@@ -41,7 +41,7 @@ export class OfficesController {
 @Kind('admin') @Controller('shifts')
 export class ShiftsController {
   constructor(private prisma: PrismaService) {}
-  private fields = ['name', 'officeId', 'officeOpen', 'officeClose', 'startTime', 'endTime', 'graceMinutes', 'lateAfterMinutes', 'breakMinutes', 'minWorkMinutes', 'halfDayMinutes', 'overtimeAfterMin', 'weeklyOffDays', 'exitDelayMinutes', 'checkoutSelfie', 'allowManual'];
+  private fields = ['name', 'officeId', 'officeOpen', 'officeClose', 'startTime', 'endTime', 'graceMinutes', 'lateAfterMinutes', 'breakMinutes', 'minWorkMinutes', 'halfDayMinutes', 'overtimeAfterMin', 'weeklyOffDays', 'exitDelayMinutes', 'checkoutSelfie', 'allowManual', 'verifyMethod', 'autoArrivalTime'];
   private pick(b: any) { return Object.fromEntries(Object.entries(b).filter(([k]) => this.fields.includes(k))) as any; }
   @Get() list() { return this.prisma.shift.findMany({ include: { office: { select: { name: true } }, _count: { select: { employees: true } } }, orderBy: { name: 'asc' } }); }
   @Post() async create(@User() u: Principal, @Body() b: any) { const s = await this.prisma.shift.create({ data: this.pick(b) }); await audit(this.prisma, u, 'shift.create', s.id); return s; }

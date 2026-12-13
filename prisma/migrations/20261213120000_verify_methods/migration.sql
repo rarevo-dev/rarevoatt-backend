@@ -1,0 +1,4 @@
+ALTER TABLE "Shift" ADD COLUMN "verifyMethod" TEXT NOT NULL DEFAULT 'EITHER';
+ALTER TABLE "Shift" ADD COLUMN "autoArrivalTime" BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE "AttendanceEvent" ADD COLUMN "method" TEXT;
+ALTER TABLE "AttendanceEvent" ADD COLUMN "arrivedAt" TIMESTAMP(3);

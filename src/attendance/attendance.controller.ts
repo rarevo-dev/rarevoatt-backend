@@ -28,7 +28,7 @@ export class MyAttendanceController {
 
   @Post('punch') @UseInterceptors(FileInterceptor('photo', { limits: { fileSize: 6 * 1024 * 1024 } }))
   punch(@User() u: Principal, @UploadedFile() photo: Express.Multer.File, @Body() b: any) {
-    return this.svc.punch(u.id, { type: b.type as EventType, latitude: b.latitude != null ? +b.latitude : undefined, longitude: b.longitude != null ? +b.longitude : undefined, clientId: b.clientId, source: b.source === 'geofence' ? 'geofence' : 'app', photo });
+    return this.svc.punch(u.id, { type: b.type as EventType, latitude: b.latitude != null ? +b.latitude : undefined, longitude: b.longitude != null ? +b.longitude : undefined, clientId: b.clientId, source: b.source === 'geofence' ? 'geofence' : 'app', photo, method: b.method === 'biometric' ? 'biometric' : b.method === 'selfie' ? 'selfie' : undefined, arrivedAt: b.arrivedAt ? new Date(b.arrivedAt) : undefined });
   }
 
   @Get('today')
@@ -75,7 +75,7 @@ export class AttendanceController {
       include: {
         office: { select: { name: true } }, department: { select: { id: true, name: true } },
         shift: { select: { startTime: true, endTime: true, minWorkMinutes: true, weeklyOffDays: true } },
-        records: { where: { date: today }, include: { events: { orderBy: { at: 'asc' }, select: { id: true, type: true, at: true, verify: true, distanceM: true, photo: { select: { id: true, deleted: true } } } } } },
+        records: { where: { date: today }, include: { events: { orderBy: { at: 'asc' }, select: { id: true, type: true, at: true, verify: true, distanceM: true, method: true, arrivedAt: true, photo: { select: { id: true, deleted: true } } } } } },
       },
       orderBy: { name: 'asc' },
     });
@@ -108,7 +108,7 @@ export class AttendanceController {
         employeeId: q.employeeId || undefined,
         employee: { ...employeeScope(u), departmentId: q.departmentId || undefined },
       },
-      include: { employee: { select: { name: true, employeeCode: true, department: { select: { name: true } } } }, office: { select: { name: true } }, events: { select: { id: true, type: true, at: true, verify: true, distanceM: true, photo: { select: { id: true, deleted: true } } } } },
+      include: { employee: { select: { name: true, employeeCode: true, department: { select: { name: true } } } }, office: { select: { name: true } }, events: { select: { id: true, type: true, at: true, verify: true, distanceM: true, method: true, photo: { select: { id: true, deleted: true } } } } },
       orderBy: [{ date: 'desc' }, { checkIn: 'asc' }],
       take: 1000,
     });
