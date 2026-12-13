@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Patch, Post, ForbiddenException } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Patch, Post, ForbiddenException } from '@nestjs/common';
 import { PrismaService } from '../common/prisma.service';
 import { Kind, Principal, User } from '../common/auth.guard';
 import { audit } from '../common/audit';
@@ -36,6 +36,20 @@ export class OfficesController {
     await audit(this.prisma, u, 'office.update', id, b);
     return o;
   }
+
+  /** Deletes the office. Employees and shifts are unassigned; past attendance stays (without office). */
+  @Delete(':id')
+  async remove(@User() u: Principal, @Param('id') id: string) {
+    this.check(u, id);
+    await this.prisma.$transaction([
+      this.prisma.employee.updateMany({ where: { officeId: id }, data: { officeId: null } }),
+      this.prisma.shift.updateMany({ where: { officeId: id }, data: { officeId: null } }),
+      this.prisma.attendanceRecord.updateMany({ where: { officeId: id }, data: { officeId: null } }),
+      this.prisma.office.delete({ where: { id } }),
+    ]);
+    await audit(this.prisma, u, 'office.delete', id);
+    return { ok: true };
+  }
 }
 
 @Kind('admin') @Controller('shifts')
@@ -46,4 +60,8 @@ export class ShiftsController {
   @Get() list() { return this.prisma.shift.findMany({ include: { office: { select: { name: true } }, _count: { select: { employees: true } } }, orderBy: { name: 'asc' } }); }
   @Post() async create(@User() u: Principal, @Body() b: any) { const s = await this.prisma.shift.create({ data: this.pick(b) }); await audit(this.prisma, u, 'shift.create', s.id); return s; }
   @Patch(':id') async update(@User() u: Principal, @Param('id') id: string, @Body() b: any) { const s = await this.prisma.shift.update({ where: { id }, data: this.pick(b) }); await audit(this.prisma, u, 'shift.update', id, b); return s; }
+  @Delete(':id') async remove(@User() u: Principal, @Param('id') id: string) {
+    await this.prisma.employee.updateMany({ where: { shiftId: id }, data: { shiftId: null } });
+    await this.prisma.shift.delete({ where: { id } }); await audit(this.prisma, u, 'shift.delete', id); return { ok: true };
+  }
 }

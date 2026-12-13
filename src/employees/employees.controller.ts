@@ -65,6 +65,18 @@ export class EmployeesController {
     return e;
   }
 
+  /** Permanently deletes the employee with all attendance, selfies, leave and notifications. */
+  @Delete(':id')
+  async remove(@User() u: Principal, @Param('id') id: string) {
+    const e = await this.get(u, id);
+    const photos = await this.prisma.attendancePhoto.findMany({ where: { event: { employeeId: id } } });
+    await this.prisma.employee.delete({ where: { id } });
+    const fs = await import('fs'); const path = await import('path'); const { UPLOAD_DIR } = await import('../attendance/attendance.service');
+    for (const p of photos) await fs.promises.unlink(path.join(UPLOAD_DIR, p.path)).catch(() => {});
+    await audit(this.prisma, u, 'employee.delete', id, { employeeCode: e.employeeCode, name: e.name });
+    return { ok: true };
+  }
+
   @Post(':id/reset-password')
   async reset(@User() u: Principal, @Param('id') id: string) {
     const e = await this.get(u, id);
