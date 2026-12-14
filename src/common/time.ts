@@ -13,3 +13,11 @@ export function haversineM(lat1: number, lon1: number, lat2: number, lon2: numbe
   const a = Math.sin(r(lat2 - lat1) / 2) ** 2 + Math.cos(r(lat1)) * Math.cos(r(lat2)) * Math.sin(r(lon2 - lon1) / 2) ** 2;
   return 2 * R * Math.asin(Math.sqrt(a));
 }
+
+/** The UTC instant of an office-local date ("YYYY-MM-DD") plus minutes after midnight (may exceed 1440). */
+export function zonedTime(date: string, minutes: number, tz: string) {
+  const guess = new Date(Date.parse(date + 'T00:00:00Z') + minutes * 60e3);
+  const l = localParts(guess, tz);
+  const localAsUtc = Date.parse(l.date + 'T00:00:00Z') + l.minutes * 60e3;
+  return new Date(+guess - (localAsUtc - +guess));
+}

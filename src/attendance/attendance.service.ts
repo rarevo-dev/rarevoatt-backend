@@ -6,7 +6,7 @@ import { randomUUID } from 'crypto';
 import { AttendanceStatus, EventType, VerifyStatus } from '@prisma/client';
 import { PrismaService } from '../common/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
-import { dateOnly, haversineM, hm, localParts } from '../common/time';
+import { dateOnly, haversineM, hm, localParts, zonedTime } from '../common/time';
 
 export const UPLOAD_DIR = process.env.UPLOAD_DIR || path.resolve('uploads');
 
@@ -51,7 +51,9 @@ export class AttendanceService {
   async punch(employeeId: string, inp: PunchInput) {
     if (inp.clientId) {
       const dup = await this.prisma.attendanceEvent.findUnique({ where: { clientId: inp.clientId }, include: { record: true } });
-      if (dup) return { duplicate: true, record: dup.record, event: dup };
+      // Same id from the same employee = the phone retried; from someone else = refuse (never reveal their record).
+      if (dup && dup.employeeId === employeeId) return { duplicate: true, record: dup.record, event: dup };
+      if (dup) throw new ConflictException('Duplicate attendance id');
     }
     const e = await this.employee(employeeId);
     if (!e.office?.geofence) throw new BadRequestException('No office location assigned. Contact your admin.');
@@ -79,6 +81,15 @@ export class AttendanceService {
     const local = localParts(now, tz);
     const date = dateOnly(local.date);
 
+    // Automatic check-out: the phone left the office area after the shift ended. No fingerprint/selfie,
+    // and the phone is just outside the area by definition.
+    const auto = inp.type === 'CHECK_OUT' && inp.source === 'geofence';
+    if (auto) {
+      const end = shift ? hm(shift.endTime) : 18 * 60 + 30, start = shift ? hm(shift.startTime) : 9 * 60 + 30;
+      const overnight = end <= start;
+      if (!overnight && local.minutes < end) throw new BadRequestException('Automatic check-out is only allowed after the shift ends');
+    }
+
     // Location verification
     let verify: VerifyStatus = VerifyStatus.MANUAL;
     let distanceM: number | null = null;
@@ -86,9 +97,10 @@ export class AttendanceService {
       if (inp.latitude == null || inp.longitude == null) throw new BadRequestException('Location is required');
       distanceM = haversineM(inp.latitude, inp.longitude, e.office.geofence.latitude, e.office.geofence.longitude);
       verify = distanceM <= e.office.geofence.radiusM ? VerifyStatus.VERIFIED : VerifyStatus.OUTSIDE_RADIUS;
+      if (auto) verify = distanceM <= e.office.geofence.radiusM + 1000 ? VerifyStatus.VERIFIED : VerifyStatus.OUTSIDE_RADIUS;
       // Verification: selfie, phone fingerprint/face, or either (per shift)
       const vm = shift?.verifyMethod || 'EITHER';
-      const needsVerify = inp.type === 'CHECK_IN' || (inp.type === 'CHECK_OUT' && shift?.checkoutSelfie);
+      const needsVerify = !auto && (inp.type === 'CHECK_IN' || (inp.type === 'CHECK_OUT' && shift?.checkoutSelfie));
       if (needsVerify) {
         const method = inp.photo ? 'selfie' : inp.method;
         if (vm === 'SELFIE' && method !== 'selfie') throw new BadRequestException('A selfie is required');
@@ -96,7 +108,7 @@ export class AttendanceService {
         if (vm === 'EITHER' && !method) throw new BadRequestException('Confirm with fingerprint, face or a selfie');
         inp.method = method as any;
       }
-      if (verify === VerifyStatus.OUTSIDE_RADIUS) {
+      if (verify === VerifyStatus.OUTSIDE_RADIUS && !auto) {
         await this.notify.toAdmins('verification_failed', 'Attendance verification failed', `${e.name} (${e.employeeCode}) tried to ${inp.type === 'CHECK_IN' ? 'check in' : 'check out'} ${Math.round(distanceM)} m from ${e.office.name}.`);
         throw new BadRequestException(`You are ${Math.round(distanceM)} m from the office. You must be within ${e.office.geofence.radiusM} m.`);
       }
@@ -119,7 +131,7 @@ export class AttendanceService {
     }
 
     const event = await this.prisma.attendanceEvent.create({
-      data: { recordId: record.id, employeeId, type: inp.type, at: now, method: inp.source === 'manual' ? 'manual' : inp.method, arrivedAt: now !== punchAt ? now : inp.arrivedAt, latitude: inp.latitude, longitude: inp.longitude, distanceM, verify, source: inp.source || 'app', clientId: inp.clientId, offline: !!inp.offline },
+      data: { recordId: record.id, employeeId, type: inp.type, at: now, method: inp.source === 'manual' ? 'manual' : auto ? 'auto' : inp.method, arrivedAt: now !== punchAt ? now : inp.arrivedAt, latitude: inp.latitude, longitude: inp.longitude, distanceM, verify, source: inp.source || 'app', clientId: inp.clientId, offline: !!inp.offline },
     });
     if (inp.photo) await this.savePhoto(event.id, inp.photo);
 
@@ -132,12 +144,12 @@ export class AttendanceService {
     }
     if (inp.type === 'CHECK_OUT') record = await this.finalize(record.id, punchAt);
 
-    const label = { CHECK_IN: 'checked in', CHECK_OUT: 'checked out', BREAK_START: 'started a break', BREAK_END: 'ended a break' }[inp.type];
+    const label = { CHECK_IN: 'checked in', CHECK_OUT: auto ? 'was checked out automatically (left the office)' : 'checked out', BREAK_START: 'started a break', BREAK_END: 'ended a break' }[inp.type];
     const time = new Intl.DateTimeFormat('en-IN', { timeZone: tz, hour: '2-digit', minute: '2-digit' }).format(now);
     this.notify.emitAdmins('attendance', { employeeId, employeeCode: e.employeeCode, name: e.name, type: inp.type, at: now, record });
     if (inp.type === 'CHECK_IN' || inp.type === 'CHECK_OUT') {
       await this.notify.toAdmins(inp.type === 'CHECK_IN' ? 'checked_in' : 'checked_out', `${e.name} ${label}`, `${e.employeeCode} ${label} at ${time}${inp.photo ? ' with a selfie' : ''}${inp.offline ? ' (no internet then, synced now)' : ''}.`);
-      await this.notify.toEmployee(employeeId, inp.type === 'CHECK_IN' ? 'checkin_success' : 'checkout_success', inp.type === 'CHECK_IN' ? 'Check-in successful' : 'Check-out successful', `Recorded at ${time}.`);
+      await this.notify.toEmployee(employeeId, inp.type === 'CHECK_IN' ? 'checkin_success' : 'checkout_success', inp.type === 'CHECK_IN' ? 'Check-in successful' : auto ? 'Checked out automatically' : 'Check-out successful', auto ? `You left the office after your shift. Check-out recorded at ${time}.` : `Recorded at ${time}.`);
     }
     if (inp.type === 'CHECK_IN' && record.lateMinutes > 0) await this.notify.toAdmins('late', `${e.name} arrived late`, `${record.lateMinutes} min late.`);
     return { record, event };
@@ -244,9 +256,44 @@ export class AttendanceService {
     }
   }
 
-  /** Every 15 min: mark absences after shift end and remind about missing check-ins/outs. */
+  /**
+   * Closes days where someone checked in but never checked out (and the phone never reported leaving):
+   * once the shift end is more than `autoCheckoutAfterMinutes` (setting, default 180) in the past, the day is
+   * checked out at the shift end, or at the last recorded event if that is later.
+   */
+  async autoClose(now = new Date()) {
+    const s = await this.prisma.setting.findUnique({ where: { key: 'autoCheckoutAfterMinutes' } });
+    const after = Number(s?.value ?? 180);
+    if (!(after >= 0)) return 0;
+    const open = await this.prisma.attendanceRecord.findMany({
+      where: { checkIn: { not: null }, checkOut: null },
+      include: { events: { orderBy: { at: 'desc' }, take: 1 }, employee: { include: { shift: true, office: true } } },
+    });
+    let closed = 0;
+    for (const r of open) {
+      const sh = r.employee.shift, tz = r.employee.office?.timezone || 'Asia/Kolkata';
+      const start = sh ? hm(sh.startTime) : 9 * 60 + 30;
+      let end = sh ? hm(sh.endTime) : 18 * 60 + 30;
+      if (end <= start) end += 1440; // overnight shift ends the next day
+      const shiftEnd = zonedTime(r.date.toISOString().slice(0, 10), end, tz);
+      if (+now < +shiftEnd + after * 60e3) continue;
+      const last = r.events[0]?.at;
+      const at = last && +last > +shiftEnd ? last : shiftEnd;
+      await this.prisma.attendanceEvent.create({ data: { recordId: r.id, employeeId: r.employeeId, type: 'CHECK_OUT', at, verify: VerifyStatus.MANUAL, source: 'system', method: 'auto' } });
+      const rec = await this.finalize(r.id, at);
+      const time = new Intl.DateTimeFormat('en-IN', { timeZone: tz, hour: '2-digit', minute: '2-digit' }).format(at);
+      await this.notify.toEmployee(r.employeeId, 'auto_checkout', 'Checked out automatically', `You did not check out. Your day was closed at ${time}.`);
+      await this.notify.toAdmins('auto_checkout', `${r.employee.name} was checked out automatically`, `${r.employee.employeeCode} did not check out; closed at ${time}.`);
+      this.notify.emitAdmins('attendance', { employeeId: r.employeeId, type: 'CHECK_OUT', at, record: rec });
+      closed++;
+    }
+    return closed;
+  }
+
+  /** Every 15 min: mark absences after shift end, remind about missing check-ins/outs, close forgotten check-outs. */
   @Cron('*/15 * * * *')
   async sweep() {
+    await this.autoClose().catch(err => console.error('autoClose failed', err));
     const emps = await this.prisma.employee.findMany({ where: { active: true, officeId: { not: null } }, include: { office: true, shift: true } });
     for (const e of emps) {
       const tz = e.office!.timezone, l = localParts(new Date(), tz), date = dateOnly(l.date);

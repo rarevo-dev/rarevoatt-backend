@@ -95,7 +95,7 @@ export class AttendanceController {
       include: {
         office: { select: { name: true } }, department: { select: { id: true, name: true } },
         shift: { select: { startTime: true, endTime: true, minWorkMinutes: true, weeklyOffDays: true, verifyMethod: true } },
-        records: { where: { date: today }, include: { events: { orderBy: { at: 'asc' }, select: { id: true, type: true, at: true, verify: true, distanceM: true, method: true, arrivedAt: true, offline: true, receivedAt: true, photo: { select: { id: true, deleted: true } } } } } },
+        records: { where: { date: today }, include: { events: { orderBy: { at: 'asc' }, select: { id: true, type: true, at: true, verify: true, distanceM: true, method: true, source: true, arrivedAt: true, offline: true, receivedAt: true, photo: { select: { id: true, deleted: true } } } } } },
         presences: { where: { date: today }, select: { stage: true, method: true, arrivedAt: true, stageAt: true, leftAt: true, distanceM: true, offline: true } },
       },
       orderBy: { name: 'asc' },
