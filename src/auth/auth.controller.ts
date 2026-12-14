@@ -1,13 +1,19 @@
-import { Body, Controller, Get, Post, UnauthorizedException, BadRequestException } from '@nestjs/common';
+import { Body, Controller, Get, Post, Req, UnauthorizedException, BadRequestException, ConflictException } from '@nestjs/common';
+import { Request } from 'express';
 import { JwtService } from '@nestjs/jwt';
 import * as bcrypt from 'bcryptjs';
 import { PrismaService } from '../common/prisma.service';
 import { AllowPasswordChange, Principal, Public, User } from '../common/auth.guard';
 import { audit } from '../common/audit';
+import { DevicesService, describe, deviceFrom } from '../devices/devices.service';
+import { NotificationsService } from '../notifications/notifications.service';
+
+export const clientIp = (req: Request) => String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || '').split(',')[0].trim() || undefined;
+export const mapLink = (lat: number, lng: number) => `https://maps.google.com/?q=${lat},${lng}`;
 
 @Controller('auth')
 export class AuthController {
-  constructor(private prisma: PrismaService, private jwt: JwtService) {}
+  constructor(private prisma: PrismaService, private jwt: JwtService, private devices: DevicesService, private notify: NotificationsService) {}
 
   @Public() @Post('admin/login')
   async adminLogin(@Body() b: { email: string; password: string }) {
@@ -17,20 +23,48 @@ export class AuthController {
     return { token: await this.jwt.signAsync({ sub: a.id, kind: 'admin' }, { expiresIn: '12h' }), admin: { id: a.id, name: a.name, email: a.email, role: a.role } };
   }
 
-  @Public() @Post('employee/login')
-  async employeeLogin(@Body() b: { employeeCode: string; password: string; deviceId?: string; platform?: 'ANDROID' | 'IOS'; fcmToken?: string; appVersion?: string }) {
+  private async checkEmployee(b: { employeeCode: string; password: string }) {
     const e = await this.prisma.employee.findUnique({ where: { employeeCode: (b.employeeCode || '').toUpperCase().trim() }, include: { credential: true } });
     if (!e || !e.active || !e.credential || !(await bcrypt.compare(b.password || '', e.credential.passwordHash))) throw new UnauthorizedException('Invalid Employee ID or password');
-    if (b.deviceId && b.platform) {
-      await this.prisma.deviceRegistration.upsert({
-        where: { employeeId_deviceId: { employeeId: e.id, deviceId: b.deviceId } },
-        create: { employeeId: e.id, deviceId: b.deviceId, platform: b.platform, fcmToken: b.fcmToken, appVersion: b.appVersion },
-        update: { fcmToken: b.fcmToken, appVersion: b.appVersion, lastSeen: new Date() },
+    return e;
+  }
+
+  /**
+   * Employee login. One ID can be logged in on one device at a time: if another device is still logged in,
+   * this one is refused with DEVICE_LOCKED and the employee can log out there or ask an admin (device-request).
+   */
+  @Public() @Post('employee/login')
+  async employeeLogin(@Body() b: any, @Req() req: Request) {
+    const e = await this.checkEmployee(b);
+    const d = deviceFrom(b, clientIp(req));
+    if (!d) throw new BadRequestException('Please update the RarevoAtt app to log in.');
+    const other = await this.devices.activeOther(e.id, d.deviceId);
+    if (other) {
+      await this.devices.event(e.id, 'BLOCKED', d);
+      const pending = await this.prisma.deviceRequest.findFirst({ where: { employeeId: e.id, deviceId: d.deviceId, status: 'PENDING' } });
+      await this.notify.toAdmins('device_blocked', `${e.name} tried to log in on another device`, `${e.employeeCode} is logged in on ${describe(other)} and tried ${describe(d)}.`);
+      const since = new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }).format(other.lastSeen);
+      throw new ConflictException({
+        statusCode: 409, code: 'DEVICE_LOCKED',
+        message: `Your ID is already logged in on another device (${describe(other)}, since ${since}). Log out on that device first, or send a request to your admin to log it out.`,
+        activeDevice: { name: describe(other), platform: other.platform, since: other.lastSeen }, requestPending: !!pending,
       });
     }
-    await audit(this.prisma, { kind: 'employee', id: e.id }, 'employee.login', b.deviceId);
-    const token = await this.jwt.signAsync({ sub: e.id, kind: 'employee', tv: e.credential.tokenVersion }, { expiresIn: '60d' });
-    return { token, mustChangePassword: e.credential.mustChangePassword, employee: { id: e.id, name: e.name, employeeCode: e.employeeCode } };
+    const { device, isNew } = await this.devices.login(e.id, d);
+    if (isNew) await this.notify.toAdmins('device_new', `${e.name} logged in on a new device`, `${e.employeeCode}: ${describe(d)}${d.latitude != null ? ` at ${mapLink(d.latitude, d.longitude!)}` : ''}.`);
+    await audit(this.prisma, { kind: 'employee', id: e.id }, 'employee.login', d.deviceId);
+    const token = await this.jwt.signAsync({ sub: e.id, kind: 'employee', tv: e.credential!.tokenVersion, did: device.deviceId }, { expiresIn: '60d' });
+    return { token, mustChangePassword: e.credential!.mustChangePassword, employee: { id: e.id, name: e.name, employeeCode: e.employeeCode } };
+  }
+
+  /** Blocked on a new device: ask an admin to log out the other device. Needs the password, so only the employee can ask. */
+  @Public() @Post('employee/device-request')
+  async deviceRequest(@Body() b: any, @Req() req: Request) {
+    const e = await this.checkEmployee(b);
+    const d = deviceFrom(b, clientIp(req));
+    if (!d) throw new BadRequestException('Please update the RarevoAtt app.');
+    await this.devices.request(e, d, typeof b.note === 'string' ? b.note.trim() : undefined);
+    return { ok: true, message: 'Request sent. You can log in here once your admin approves it.' };
   }
 
   @AllowPasswordChange() @Post('employee/change-password')
@@ -41,7 +75,7 @@ export class AuthController {
     if (!c || !(await bcrypt.compare(b.currentPassword || '', c.passwordHash))) throw new UnauthorizedException('Current password is wrong');
     const upd = await this.prisma.employeeCredential.update({ where: { employeeId: u.id }, data: { passwordHash: await bcrypt.hash(b.newPassword, 12), mustChangePassword: false, tokenVersion: { increment: 1 } } });
     await audit(this.prisma, u, 'employee.password_changed');
-    return { token: await this.jwt.signAsync({ sub: u.id, kind: 'employee', tv: upd.tokenVersion }, { expiresIn: '60d' }) };
+    return { token: await this.jwt.signAsync({ sub: u.id, kind: 'employee', tv: upd.tokenVersion, did: u.deviceId }, { expiresIn: '60d' }) };
   }
 
   /** Employees can't reset their own password without an admin; this logs a request admins see. */
@@ -53,8 +87,11 @@ export class AuthController {
   }
 
   @AllowPasswordChange() @Post('logout')
-  async logout(@User() u: Principal, @Body() b: { deviceId?: string }) {
-    if (u.kind === 'employee' && b.deviceId) await this.prisma.deviceRegistration.deleteMany({ where: { employeeId: u.id, deviceId: b.deviceId } });
+  async logout(@User() u: Principal, @Body() b: any, @Req() req: Request) {
+    if (u.kind === 'employee') {
+      const d = deviceFrom({ ...b, deviceId: b.deviceId || u.deviceId }, clientIp(req));
+      if (d) await this.devices.logout(u.id, d);
+    }
     return { ok: true };
   }
 

@@ -47,6 +47,7 @@ enum LeaveStatus {
 enum Platform {
   ANDROID
   IOS
+  WEB
 }
 
 model Admin {
@@ -91,6 +92,8 @@ model Employee {
   devices       DeviceRegistration[]
   notifications Notification[]
   presences     Presence[]
+  deviceEvents  DeviceEvent[]
+  deviceRequests DeviceRequest[]
   joinedAt      DateTime             @default(now())
   createdAt     DateTime             @default(now())
 }
@@ -281,17 +284,72 @@ model AuditLog {
   createdAt DateTime @default(now())
 }
 
+/// A phone or browser an employee has logged in on. Only one may be active (logged in) at a time.
 model DeviceRegistration {
-  id         String   @id @default(uuid())
-  employeeId String
-  employee   Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
-  deviceId   String
-  platform   Platform
-  fcmToken   String?
-  appVersion String?
-  lastSeen   DateTime @default(now())
+  id          String    @id @default(uuid())
+  employeeId  String
+  employee    Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  deviceId    String
+  platform    Platform
+  model       String?   // e.g. "Samsung SM-A525F" or "iPhone Safari"
+  os          String?   // e.g. "Android 14", "iOS 18.1"
+  userAgent   String?
+  fcmToken    String?
+  appVersion  String?
+  active      Boolean   @default(true)
+  firstSeen   DateTime  @default(now())
+  firstLat    Float?
+  firstLng    Float?
+  lastLat     Float?
+  lastLng     Float?
+  loggedOutAt DateTime?
+  lastSeen    DateTime  @default(now())
+  pushSub     Json?     // web push subscription (web app)
+  credId      String?   // Face ID / Touch ID passkey (web app)
+  credKey     Bytes?
+  credCounter Int       @default(0)
+  challenge   String?
 
   @@unique([employeeId, deviceId])
+}
+
+/// Login / logout history per device, with location, shown to admins.
+model DeviceEvent {
+  id         String    @id @default(uuid())
+  employeeId String
+  employee   Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  deviceId   String?
+  platform   Platform?
+  model      String?
+  action     String    // LOGIN | LOGOUT | BLOCKED | LOGOUT_REQUEST | ADMIN_LOGOUT | NEW_DEVICE
+  latitude   Float?
+  longitude  Float?
+  ip         String?
+  note       String?
+  byAdminId  String?
+  at         DateTime  @default(now())
+
+  @@index([employeeId, at])
+}
+
+/// "Log out my other device" requests from an employee blocked on a new device.
+model DeviceRequest {
+  id         String    @id @default(uuid())
+  employeeId String
+  employee   Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  deviceId   String
+  platform   Platform?
+  model      String?
+  note       String?
+  latitude   Float?
+  longitude  Float?
+  status     String    @default("PENDING") // PENDING | APPROVED | REJECTED
+  adminNote  String?
+  decidedBy  String?
+  decidedAt  DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@index([status, createdAt])
 }
 
 model AppRelease {

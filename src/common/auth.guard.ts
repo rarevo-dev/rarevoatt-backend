@@ -5,7 +5,7 @@ import { PrismaService } from './prisma.service';
 
 export type Principal =
   | { kind: 'admin'; id: string; role: string; officeIds: string[] | null }
-  | { kind: 'employee'; id: string };
+  | { kind: 'employee'; id: string; deviceId?: string };
 
 export const Kind = (...kinds: ('admin' | 'employee')[]) => SetMetadata('kinds', kinds);
 export const Public = () => SetMetadata('public', true);
@@ -32,8 +32,13 @@ export class AuthGuard implements CanActivate {
     } else {
       const e = await this.prisma.employee.findUnique({ where: { id: p.sub }, include: { credential: true } });
       if (!e || !e.active || !e.credential || e.credential.tokenVersion !== p.tv) throw new UnauthorizedException();
+      // Sessions are tied to a device: logged out there (by the employee or an admin) = this token stops working.
+      if (p.did) {
+        const dev = await this.prisma.deviceRegistration.findUnique({ where: { employeeId_deviceId: { employeeId: e.id, deviceId: p.did } }, select: { active: true } });
+        if (!dev?.active) throw new UnauthorizedException('DEVICE_LOGGED_OUT');
+      }
       if (e.credential.mustChangePassword && !meta<boolean>('pwchange')) throw new ForbiddenException('PASSWORD_CHANGE_REQUIRED');
-      req.user = { kind: 'employee', id: e.id };
+      req.user = { kind: 'employee', id: e.id, deviceId: p.did };
     }
     const kinds = meta<string[]>('kinds');
     if (kinds && !kinds.includes(req.user.kind)) throw new ForbiddenException();

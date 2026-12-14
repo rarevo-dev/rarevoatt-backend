@@ -6,6 +6,7 @@ import { EventType } from '@prisma/client';
 import { PrismaService } from '../common/prisma.service';
 import { Kind, Principal, User, employeeScope } from '../common/auth.guard';
 import { AttendanceService, PresenceStage, UPLOAD_DIR, deviceTime } from './attendance.service';
+import { WebAuthnService } from '../web/web.controller';
 import { dateOnly, localParts } from '../common/time';
 import { audit } from '../common/audit';
 
@@ -24,10 +25,19 @@ export function rangeFor(q: { range?: string; from?: string; to?: string }, tz =
 /** Employee mobile endpoints */
 @Kind('employee') @Controller('me/attendance')
 export class MyAttendanceController {
-  constructor(private svc: AttendanceService, private prisma: PrismaService) {}
+  constructor(private svc: AttendanceService, private prisma: PrismaService, private webauthn: WebAuthnService) {}
 
   @Post('punch') @UseInterceptors(FileInterceptor('photo', { limits: { fileSize: 6 * 1024 * 1024 } }))
-  punch(@User() u: Principal, @UploadedFile() photo: Express.Multer.File, @Body() b: any) {
+  async punch(@User() u: Principal, @UploadedFile() photo: Express.Multer.File, @Body() b: any) {
+    // Web app: "fingerprint / Face ID" must carry the passkey signature, checked here (the native app's OS check is trusted).
+    if (b.method === 'biometric' && !photo && u.kind === 'employee' && u.deviceId && b.source !== 'geofence') {
+      const dev = await this.prisma.deviceRegistration.findUnique({ where: { employeeId_deviceId: { employeeId: u.id, deviceId: u.deviceId } }, select: { platform: true } });
+      if (dev?.platform === 'WEB') {
+        let resp: any; try { resp = typeof b.webauthn === 'string' ? JSON.parse(b.webauthn) : b.webauthn; } catch { resp = null; }
+        if (!resp) throw new BadRequestException('Confirm with Face ID / fingerprint');
+        await this.webauthn.verify(u, resp);
+      }
+    }
     // Offline punches carry the capture time and the phone clock at send time, so a wrong phone clock is corrected.
     const offline = b.offline === 'true' || b.offline === true;
     const capturedAt = offline && b.capturedAt ? deviceTime(new Date(b.capturedAt), b.deviceNow ? new Date(b.deviceNow) : undefined) : undefined;

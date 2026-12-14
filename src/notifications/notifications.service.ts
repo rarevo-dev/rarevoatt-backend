@@ -3,6 +3,8 @@ import { WebSocketGateway, WebSocketServer, OnGatewayConnection } from '@nestjs/
 import { JwtService } from '@nestjs/jwt';
 import { Server, Socket } from 'socket.io';
 import * as admin from 'firebase-admin';
+import * as webpush from 'web-push';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../common/prisma.service';
 
 /** Real-time channel: admins join room "admins"; employees join "emp:<id>". */
@@ -22,12 +24,17 @@ export class RealtimeGateway implements OnGatewayConnection {
 export class NotificationsService implements OnModuleInit {
   private log = new Logger('Notify');
   private fcm = false;
+  private web = false;
   constructor(private prisma: PrismaService, private rt: RealtimeGateway) {}
 
   onModuleInit() {
     const b64 = process.env.FIREBASE_SERVICE_ACCOUNT_B64;
     if (b64) { admin.initializeApp({ credential: admin.credential.cert(JSON.parse(Buffer.from(b64, 'base64').toString())) }); this.fcm = true; }
     else this.log.warn('FIREBASE_SERVICE_ACCOUNT_B64 not set: push notifications disabled (in-app + websocket still work)');
+    if (process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY) {
+      webpush.setVapidDetails(process.env.VAPID_SUBJECT || 'mailto:admin@rarevoindia.com', process.env.VAPID_PUBLIC_KEY, process.env.VAPID_PRIVATE_KEY);
+      this.web = true;
+    } else this.log.warn('VAPID keys not set: web app push notifications disabled');
   }
 
   /** Live dashboard event without a stored notification. */
@@ -45,6 +52,15 @@ export class NotificationsService implements OnModuleInit {
     if (this.fcm) {
       const tokens = (await this.prisma.deviceRegistration.findMany({ where: { employeeId, fcmToken: { not: null } } })).map(d => d.fcmToken!) ;
       if (tokens.length) await admin.messaging().sendEachForMulticast({ tokens, notification: { title, body }, data: { type } }).catch(e => this.log.error(e.message));
+    }
+    if (this.web) {
+      const subs = await this.prisma.deviceRegistration.findMany({ where: { employeeId, active: true, pushSub: { not: Prisma.DbNull } }, select: { id: true, pushSub: true } });
+      for (const s of subs) {
+        await webpush.sendNotification(s.pushSub as any, JSON.stringify({ title, body, type, tag: type }), { TTL: 3600 * 12 }).catch(async (e: any) => {
+          if (e.statusCode === 404 || e.statusCode === 410) await this.prisma.deviceRegistration.update({ where: { id: s.id }, data: { pushSub: Prisma.DbNull } });
+          else this.log.error(`web push: ${e.message}`);
+        });
+      }
     }
     return n;
   }

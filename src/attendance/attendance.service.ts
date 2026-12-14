@@ -304,6 +304,12 @@ export class AttendanceService {
       const leave = await this.prisma.leaveRequest.findFirst({ where: { employeeId: e.id, status: 'APPROVED', fromDate: { lte: date }, toDate: { gte: date } } });
       if (leave) { if (!rec) await this.prisma.attendanceRecord.create({ data: { employeeId: e.id, officeId: e.officeId, date, status: 'LEAVE' } }); continue; }
       const start = hm(s.startTime), end = hm(s.endTime);
+      // Web app users can't get reminders scheduled on the phone: send "time to check in" at shift start.
+      if (!rec && l.minutes >= start && l.minutes < start + 15) {
+        const web = await this.prisma.deviceRegistration.count({ where: { employeeId: e.id, active: true, platform: 'WEB' } });
+        const sent = web && await this.prisma.notification.count({ where: { employeeId: e.id, type: 'shift_start', createdAt: { gte: new Date(Date.now() - 12 * 3600e3) } } });
+        if (web && !sent) await this.notify.toEmployee(e.id, 'shift_start', 'Time to check in', `Your shift starts at ${s.startTime}. Open RarevoAtt to check in.`);
+      }
       if (!rec && l.minutes >= start + s.lateAfterMinutes + 60 && l.minutes < start + s.lateAfterMinutes + 75)
         await this.notify.toAdmins('no_attendance', `${e.name} has not recorded attendance`, `${e.employeeCode} has not checked in today.`);
       if (!rec && l.minutes >= end + 60)

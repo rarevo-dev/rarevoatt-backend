@@ -4,6 +4,7 @@ import { randomInt } from 'crypto';
 import { PrismaService } from '../common/prisma.service';
 import { Kind, Principal, User, employeeScope } from '../common/auth.guard';
 import { audit } from '../common/audit';
+import { DevicesService } from '../devices/devices.service';
 
 function tempPassword() {
   const sets = ['ABCDEFGHJKLMNPQRSTUVWXYZ', 'abcdefghijkmnpqrstuvwxyz', '23456789', '@#$%'];
@@ -16,7 +17,7 @@ function tempPassword() {
 
 @Kind('admin') @Controller('employees')
 export class EmployeesController {
-  constructor(private prisma: PrismaService) {}
+  constructor(private prisma: PrismaService, private devices: DevicesService) {}
 
   @Get()
   list(@User() u: Principal, @Query() q: { search?: string; departmentId?: string; officeId?: string; active?: string; sort?: string }) {
@@ -60,7 +61,7 @@ export class EmployeesController {
     const allowed = ['name', 'email', 'phone', 'designation', 'departmentId', 'officeId', 'shiftId', 'active', 'photoUrl'];
     const data = Object.fromEntries(Object.entries(b).filter(([k]) => allowed.includes(k)));
     const e = await this.prisma.employee.update({ where: { id }, data });
-    if (b.active === false) await this.prisma.employeeCredential.update({ where: { employeeId: id }, data: { tokenVersion: { increment: 1 } } });
+    if (b.active === false) await this.devices.logoutAll(id, 'ADMIN_LOGOUT', { note: 'Employee deactivated', byAdminId: u.id });
     await audit(this.prisma, u, 'employee.update', id, data);
     return e;
   }
@@ -81,7 +82,8 @@ export class EmployeesController {
   async reset(@User() u: Principal, @Param('id') id: string) {
     const e = await this.get(u, id);
     const password = tempPassword();
-    await this.prisma.employeeCredential.update({ where: { employeeId: id }, data: { passwordHash: await bcrypt.hash(password, 12), mustChangePassword: true, tokenVersion: { increment: 1 } } });
+    await this.prisma.employeeCredential.update({ where: { employeeId: id }, data: { passwordHash: await bcrypt.hash(password, 12), mustChangePassword: true } });
+    await this.devices.logoutAll(id, 'ADMIN_LOGOUT', { note: 'Password reset', byAdminId: u.id });
     await audit(this.prisma, u, 'employee.reset_password', id);
     return { employeeId: e.employeeCode, temporaryPassword: password };
   }
