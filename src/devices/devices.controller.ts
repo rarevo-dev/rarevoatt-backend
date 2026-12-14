@@ -41,6 +41,21 @@ export class DevicesController {
     return { ok: true, loggedOut: n, employee: e.employeeCode };
   }
 
+  /** Every logged-in device, for the Devices & Logins page. */
+  @Get('devices/active')
+  active(@User() u: Principal) {
+    return this.prisma.deviceRegistration.findMany({
+      where: { active: true, employee: employeeScope(u) }, orderBy: { lastSeen: 'desc' },
+      select: { id: true, deviceId: true, platform: true, model: true, os: true, appVersion: true, firstSeen: true, firstLat: true, firstLng: true, lastLat: true, lastLng: true, lastSeen: true, credId: true, employee: { select: { id: true, name: true, employeeCode: true } } },
+    }).then(l => l.map(({ credId, ...d }) => ({ ...d, faceIdSetUp: !!credId })));
+  }
+
+  /** Recent logins, logouts and blocked attempts across all employees. */
+  @Get('device-events')
+  events(@User() u: Principal, @Query('take') take = '200') {
+    return this.prisma.deviceEvent.findMany({ where: { employee: employeeScope(u) }, orderBy: { at: 'desc' }, take: Math.min(+take || 200, 1000), include: { employee: { select: { id: true, name: true, employeeCode: true } } } });
+  }
+
   @Get('device-requests')
   requests(@User() u: Principal, @Query('status') status?: string) {
     return this.prisma.deviceRequest.findMany({

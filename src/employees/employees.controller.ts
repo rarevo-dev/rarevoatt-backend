@@ -27,7 +27,7 @@ export class EmployeesController {
     if (q.officeId) where.officeId = q.officeId;
     if (q.active) where.active = q.active === 'true';
     const [field, dir] = (q.sort || 'createdAt:desc').split(':');
-    return this.prisma.employee.findMany({ where, orderBy: { [field]: dir === 'asc' ? 'asc' : 'desc' }, include: { department: true, office: { select: { id: true, name: true } }, shift: { select: { id: true, name: true } } } });
+    return this.prisma.employee.findMany({ where, orderBy: { [field]: dir === 'asc' ? 'asc' : 'desc' }, include: { department: true, office: { select: { id: true, name: true } }, shift: { select: { id: true, name: true } }, devices: { where: { active: true }, select: { model: true, os: true, platform: true, lastSeen: true } } } });
   }
 
   @Get(':id')
