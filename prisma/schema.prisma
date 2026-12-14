@@ -90,6 +90,7 @@ model Employee {
   leaves        LeaveRequest[]
   devices       DeviceRegistration[]
   notifications Notification[]
+  presences     Presence[]
   joinedAt      DateTime             @default(now())
   createdAt     DateTime             @default(now())
 }
@@ -188,7 +189,31 @@ model AttendanceEvent {
   method      String?           // selfie | biometric | manual
   arrivedAt   DateTime?         // when the phone entered the office geofence
   clientId    String?           @unique // idempotency key from device
+  offline     Boolean           @default(false) // captured without internet, sent later
+  receivedAt  DateTime          @default(now()) // when the server got it
   photo       AttendancePhoto?
+}
+
+/// Where an employee is before check-in today: reached the office, verifying, checked in, or left.
+/// One row per employee per office-local day. arrivedAt is the server-accepted arrival used as check-in time.
+model Presence {
+  id         String    @id @default(uuid())
+  employeeId String
+  employee   Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  date       DateTime  @db.Date
+  stage      String    @default("ARRIVED") // ARRIVED | VERIFYING | CHECKED_IN | LEFT
+  method     String?   // while VERIFYING: selfie | biometric
+  arrivedAt  DateTime
+  stageAt    DateTime  @default(now())
+  leftAt     DateTime?
+  latitude   Float?
+  longitude  Float?
+  distanceM  Float?
+  offline    Boolean   @default(false)
+  updatedAt  DateTime  @updatedAt
+
+  @@unique([employeeId, date])
+  @@index([date])
 }
 
 model AttendancePhoto {

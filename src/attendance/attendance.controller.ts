@@ -1,11 +1,11 @@
-import { Body, Controller, Get, NotFoundException, Param, Post, Query, Res, UploadedFile, UseInterceptors, ForbiddenException } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, NotFoundException, Param, Post, Query, Res, UploadedFile, UseInterceptors, ForbiddenException } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { Response } from 'express';
 import * as path from 'path';
 import { EventType } from '@prisma/client';
 import { PrismaService } from '../common/prisma.service';
 import { Kind, Principal, User, employeeScope } from '../common/auth.guard';
-import { AttendanceService, UPLOAD_DIR } from './attendance.service';
+import { AttendanceService, PresenceStage, UPLOAD_DIR, deviceTime } from './attendance.service';
 import { dateOnly, localParts } from '../common/time';
 import { audit } from '../common/audit';
 
@@ -28,16 +28,36 @@ export class MyAttendanceController {
 
   @Post('punch') @UseInterceptors(FileInterceptor('photo', { limits: { fileSize: 6 * 1024 * 1024 } }))
   punch(@User() u: Principal, @UploadedFile() photo: Express.Multer.File, @Body() b: any) {
-    return this.svc.punch(u.id, { type: b.type as EventType, latitude: b.latitude != null ? +b.latitude : undefined, longitude: b.longitude != null ? +b.longitude : undefined, clientId: b.clientId, source: b.source === 'geofence' ? 'geofence' : 'app', photo, method: b.method === 'biometric' ? 'biometric' : b.method === 'selfie' ? 'selfie' : undefined, arrivedAt: b.arrivedAt ? new Date(b.arrivedAt) : undefined });
+    // Offline punches carry the capture time and the phone clock at send time, so a wrong phone clock is corrected.
+    const offline = b.offline === 'true' || b.offline === true;
+    const capturedAt = offline && b.capturedAt ? deviceTime(new Date(b.capturedAt), b.deviceNow ? new Date(b.deviceNow) : undefined) : undefined;
+    if (capturedAt && isNaN(+capturedAt)) throw new BadRequestException('Invalid capture time');
+    return this.svc.punch(u.id, { type: b.type as EventType, latitude: b.latitude != null ? +b.latitude : undefined, longitude: b.longitude != null ? +b.longitude : undefined, clientId: b.clientId, source: b.source === 'geofence' ? 'geofence' : 'app', photo, method: b.method === 'biometric' ? 'biometric' : b.method === 'selfie' ? 'selfie' : undefined, arrivedAt: b.arrivedAt ? new Date(b.arrivedAt) : undefined, at: capturedAt, offline: !!capturedAt });
+  }
+
+  /** Live presence before check-in: ARRIVED / VERIFYING / CANCELLED / LEFT. Sent by the app as it happens (or later if offline). */
+  @Post('presence')
+  presence(@User() u: Principal, @Body() b: any) {
+    const stage = String(b.stage || '').toUpperCase();
+    if (!['ARRIVED', 'VERIFYING', 'CANCELLED', 'LEFT'].includes(stage)) throw new BadRequestException('Unknown stage');
+    const offline = b.offline === true || b.offline === 'true';
+    const at = b.at ? deviceTime(new Date(b.at), b.deviceNow ? new Date(b.deviceNow) : undefined) : new Date();
+    if (isNaN(+at)) throw new BadRequestException('Invalid time');
+    const num = (v: any) => (v == null || v === '' || isNaN(+v) ? undefined : +v);
+    return this.svc.presence(u.id, { stage: stage as PresenceStage, at, latitude: num(b.latitude), longitude: num(b.longitude), method: b.method === 'biometric' ? 'biometric' : b.method === 'selfie' ? 'selfie' : undefined, offline });
   }
 
   @Get('today')
   async today(@User() u: Principal) {
     const e = await this.prisma.employee.findUniqueOrThrow({ where: { id: u.id }, include: { office: { include: { geofence: true } }, shift: true } });
     const tz = e.office?.timezone || 'Asia/Kolkata';
-    const record = await this.prisma.attendanceRecord.findUnique({ where: { employeeId_date: { employeeId: u.id, date: dateOnly(localParts(new Date(), tz).date) } }, include: { events: { orderBy: { at: 'asc' } } } });
+    const date = dateOnly(localParts(new Date(), tz).date);
+    const [record, presence] = await Promise.all([
+      this.prisma.attendanceRecord.findUnique({ where: { employeeId_date: { employeeId: u.id, date } }, include: { events: { orderBy: { at: 'asc' } } } }),
+      this.prisma.presence.findUnique({ where: { employeeId_date: { employeeId: u.id, date } } }),
+    ]);
     // Geofence config for the device's native geofencing
-    return { record, office: e.office && { id: e.office.id, name: e.office.name, timezone: tz, latitude: e.office.geofence?.latitude, longitude: e.office.geofence?.longitude, radiusM: e.office.geofence?.radiusM }, shift: e.shift };
+    return { record, presence, serverTime: new Date(), office: e.office && { id: e.office.id, name: e.office.name, timezone: tz, latitude: e.office.geofence?.latitude, longitude: e.office.geofence?.longitude, radiusM: e.office.geofence?.radiusM }, shift: e.shift };
   }
 
   @Get('calendar')
@@ -74,12 +94,13 @@ export class AttendanceController {
       where: { active: true, ...employeeScope(u) },
       include: {
         office: { select: { name: true } }, department: { select: { id: true, name: true } },
-        shift: { select: { startTime: true, endTime: true, minWorkMinutes: true, weeklyOffDays: true } },
-        records: { where: { date: today }, include: { events: { orderBy: { at: 'asc' }, select: { id: true, type: true, at: true, verify: true, distanceM: true, method: true, arrivedAt: true, photo: { select: { id: true, deleted: true } } } } } },
+        shift: { select: { startTime: true, endTime: true, minWorkMinutes: true, weeklyOffDays: true, verifyMethod: true } },
+        records: { where: { date: today }, include: { events: { orderBy: { at: 'asc' }, select: { id: true, type: true, at: true, verify: true, distanceM: true, method: true, arrivedAt: true, offline: true, receivedAt: true, photo: { select: { id: true, deleted: true } } } } } },
+        presences: { where: { date: today }, select: { stage: true, method: true, arrivedAt: true, stageAt: true, leftAt: true, distanceM: true, offline: true } },
       },
       orderBy: { name: 'asc' },
     });
-    return emps.map(e => ({ id: e.id, name: e.name, employeeCode: e.employeeCode, photoUrl: e.photoUrl, designation: e.designation, office: e.office?.name, department: e.department, shift: e.shift, record: e.records[0] || null }));
+    return emps.map(e => ({ id: e.id, name: e.name, employeeCode: e.employeeCode, photoUrl: e.photoUrl, designation: e.designation, office: e.office?.name, department: e.department, shift: e.shift, record: e.records[0] || null, presence: e.presences[0] || null }));
   }
 
   /** 7 days of records for every employee in scope, for the weekly tracking grid. */
@@ -108,7 +129,7 @@ export class AttendanceController {
         employeeId: q.employeeId || undefined,
         employee: { ...employeeScope(u), departmentId: q.departmentId || undefined },
       },
-      include: { employee: { select: { name: true, employeeCode: true, department: { select: { name: true } } } }, office: { select: { name: true } }, events: { select: { id: true, type: true, at: true, verify: true, distanceM: true, method: true, photo: { select: { id: true, deleted: true } } } } },
+      include: { employee: { select: { name: true, employeeCode: true, department: { select: { name: true } } } }, office: { select: { name: true } }, events: { select: { id: true, type: true, at: true, verify: true, distanceM: true, method: true, offline: true, receivedAt: true, photo: { select: { id: true, deleted: true } } } } },
       orderBy: [{ date: 'desc' }, { checkIn: 'asc' }],
       take: 1000,
     });

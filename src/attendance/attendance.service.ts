@@ -14,6 +14,27 @@ export interface PunchInput {
   type: EventType; latitude?: number; longitude?: number; clientId?: string; source?: 'app' | 'geofence' | 'manual';
   photo?: Express.Multer.File; at?: Date; manualBy?: string;
   method?: 'selfie' | 'biometric'; arrivedAt?: Date;
+  /** Captured without internet and sent later; `at` is the (clock-corrected) capture time. */
+  offline?: boolean;
+}
+
+export type PresenceStage = 'ARRIVED' | 'VERIFYING' | 'CANCELLED' | 'LEFT';
+export interface PresenceInput { stage: PresenceStage; at: Date; latitude?: number; longitude?: number; method?: 'selfie' | 'biometric'; offline?: boolean }
+
+/** Max age of an offline punch/arrival the server still accepts. */
+export const OFFLINE_MAX_MS = 36 * 3600e3;
+/** Max gap between arriving at the office and confirming check-in for the arrival time to be used. */
+const ARRIVAL_MAX_MS = 3 * 3600e3;
+/** Arrival time sent inside a punch by app versions before presence tracking: trusted only this far back. */
+const LEGACY_ARRIVAL_MAX_MS = 30 * 60e3;
+
+/**
+ * Converts a time read from the phone's clock to server time. The phone sends its clock reading at send time
+ * (deviceNow); the difference to the server clock is the phone's clock error, so a wrong phone clock can't shift times.
+ */
+export function deviceTime(captured: Date, deviceNow?: Date, serverNow = new Date()) {
+  if (!deviceNow || isNaN(+deviceNow)) return captured;
+  return new Date(+captured + (+serverNow - +deviceNow));
 }
 
 @Injectable()
@@ -36,11 +57,24 @@ export class AttendanceService {
     if (!e.office?.geofence) throw new BadRequestException('No office location assigned. Contact your admin.');
     const shift = e.shift;
     const tz = e.office.timezone;
-    let now = inp.at || new Date();
-    // Auto arrival time: use the moment the phone entered the office (max 3h ago) as the check-in time.
-    if (inp.type === 'CHECK_IN' && inp.arrivedAt && (shift?.autoArrivalTime ?? true)) {
-      const age = Date.now() - +inp.arrivedAt;
-      if (age > 0 && age < 3 * 3600e3) now = inp.arrivedAt;
+    if (inp.offline && inp.at) {
+      const age = Date.now() - +inp.at;
+      if (age > OFFLINE_MAX_MS) throw new BadRequestException('This offline attendance is too old to sync. Ask your admin to add it.');
+      if (age < -2 * 60e3) throw new BadRequestException('Attendance time is in the future. Check the phone date and time.');
+      if (age < 0) inp.at = new Date();
+    }
+    const punchAt = inp.at || new Date();
+    let now = punchAt;
+    const punchDate = dateOnly(localParts(punchAt, tz).date);
+    // Auto arrival time: use the moment the phone entered the office as the check-in time.
+    // Prefer the arrival the server recorded (reported when it happened); old app versions send it with the punch.
+    let presence = inp.type === 'CHECK_IN' ? await this.prisma.presence.findUnique({ where: { employeeId_date: { employeeId, date: punchDate } } }) : null;
+    if (inp.type === 'CHECK_IN' && inp.source !== 'manual' && (shift?.autoArrivalTime ?? true)) {
+      const recorded = presence && presence.stage !== 'LEFT' && this.arrivalAtOffice(presence.distanceM, e.office.geofence.radiusM);
+      const arrival = recorded ? presence!.arrivedAt : inp.arrivedAt;
+      const maxAge = recorded ? ARRIVAL_MAX_MS : LEGACY_ARRIVAL_MAX_MS;
+      const age = arrival ? +punchAt - +arrival : -1;
+      if (arrival && age > 0 && age < maxAge) now = arrival;
     }
     const local = localParts(now, tz);
     const date = dateOnly(local.date);
@@ -85,21 +119,87 @@ export class AttendanceService {
     }
 
     const event = await this.prisma.attendanceEvent.create({
-      data: { recordId: record.id, employeeId, type: inp.type, at: now, method: inp.source === 'manual' ? 'manual' : inp.method, arrivedAt: inp.arrivedAt, latitude: inp.latitude, longitude: inp.longitude, distanceM, verify, source: inp.source || 'app', clientId: inp.clientId },
+      data: { recordId: record.id, employeeId, type: inp.type, at: now, method: inp.source === 'manual' ? 'manual' : inp.method, arrivedAt: now !== punchAt ? now : inp.arrivedAt, latitude: inp.latitude, longitude: inp.longitude, distanceM, verify, source: inp.source || 'app', clientId: inp.clientId, offline: !!inp.offline },
     });
     if (inp.photo) await this.savePhoto(event.id, inp.photo);
 
-    if (inp.type === 'CHECK_OUT') record = await this.finalize(record.id, now);
+    if (inp.type === 'CHECK_IN') {
+      presence = await this.prisma.presence.upsert({
+        where: { employeeId_date: { employeeId, date } },
+        create: { employeeId, date, stage: 'CHECKED_IN', arrivedAt: now, stageAt: punchAt, latitude: inp.latitude, longitude: inp.longitude, distanceM, offline: !!inp.offline },
+        update: { stage: 'CHECKED_IN', method: null, stageAt: punchAt },
+      });
+    }
+    if (inp.type === 'CHECK_OUT') record = await this.finalize(record.id, punchAt);
 
     const label = { CHECK_IN: 'checked in', CHECK_OUT: 'checked out', BREAK_START: 'started a break', BREAK_END: 'ended a break' }[inp.type];
     const time = new Intl.DateTimeFormat('en-IN', { timeZone: tz, hour: '2-digit', minute: '2-digit' }).format(now);
     this.notify.emitAdmins('attendance', { employeeId, employeeCode: e.employeeCode, name: e.name, type: inp.type, at: now, record });
     if (inp.type === 'CHECK_IN' || inp.type === 'CHECK_OUT') {
-      await this.notify.toAdmins(inp.type === 'CHECK_IN' ? 'checked_in' : 'checked_out', `${e.name} ${label}`, `${e.employeeCode} ${label} at ${time}${inp.photo ? ' with a selfie' : ''}.`);
+      await this.notify.toAdmins(inp.type === 'CHECK_IN' ? 'checked_in' : 'checked_out', `${e.name} ${label}`, `${e.employeeCode} ${label} at ${time}${inp.photo ? ' with a selfie' : ''}${inp.offline ? ' (no internet then, synced now)' : ''}.`);
       await this.notify.toEmployee(employeeId, inp.type === 'CHECK_IN' ? 'checkin_success' : 'checkout_success', inp.type === 'CHECK_IN' ? 'Check-in successful' : 'Check-out successful', `Recorded at ${time}.`);
     }
     if (inp.type === 'CHECK_IN' && record.lateMinutes > 0) await this.notify.toAdmins('late', `${e.name} arrived late`, `${record.lateMinutes} min late.`);
     return { record, event };
+  }
+
+  /** An arrival counts only with a location near the office (OS geofences are 100 m minimum, plus GPS drift). */
+  private arrivalAtOffice(distanceM: number | null | undefined, radiusM: number) {
+    return distanceM != null && distanceM <= Math.max(radiusM, 100) + 100;
+  }
+
+  /**
+   * Tracks where the employee is before check-in so the dashboard can show it live:
+   * ARRIVED (phone entered the office area), VERIFYING (fingerprint/selfie screen open),
+   * CANCELLED (back to ARRIVED), LEFT (went out without checking in). Ignored once checked in.
+   */
+  async presence(employeeId: string, inp: PresenceInput) {
+    const e = await this.employee(employeeId);
+    if (!e.office) throw new BadRequestException('No office assigned');
+    const age = Date.now() - +inp.at;
+    if (isNaN(age)) throw new BadRequestException('Invalid time');
+    if (age > OFFLINE_MAX_MS) throw new BadRequestException('Too old to sync');
+    if (age < -2 * 60e3) throw new BadRequestException('Time is in the future. Check the phone date and time.');
+    if (age < 0) inp.at = new Date();
+    const date = dateOnly(localParts(inp.at, e.office.timezone).date);
+    const geo = e.office.geofence;
+    const distanceM = geo && inp.latitude != null && inp.longitude != null ? haversineM(inp.latitude, inp.longitude, geo.latitude, geo.longitude) : null;
+    const where = { employeeId_date: { employeeId, date } };
+    const cur = await this.prisma.presence.findUnique({ where });
+    if (cur?.stage === 'CHECKED_IN') return { presence: cur, changed: false };
+    const rec = await this.prisma.attendanceRecord.findUnique({ where: { employeeId_date: { employeeId, date } } });
+    if (rec?.checkIn) return { presence: cur, changed: false };
+
+    const loc = { latitude: inp.latitude, longitude: inp.longitude, distanceM };
+    // A newer location only replaces the stored one if it is better (closer, or the first one).
+    const betterLoc = (c: typeof cur) => distanceM != null && (c?.distanceM == null || distanceM < c.distanceM) ? loc : {};
+    let presence = cur;
+    switch (inp.stage) {
+      case 'ARRIVED':
+        if (!cur) presence = await this.prisma.presence.create({ data: { employeeId, date, stage: 'ARRIVED', arrivedAt: inp.at, stageAt: inp.at, offline: !!inp.offline, ...loc } });
+        else if (cur.stage === 'LEFT') presence = await this.prisma.presence.update({ where, data: { stage: 'ARRIVED', arrivedAt: inp.at, stageAt: inp.at, leftAt: null, method: null, offline: !!inp.offline, ...loc } });
+        else if (+inp.at < +cur.arrivedAt) presence = await this.prisma.presence.update({ where, data: { arrivedAt: inp.at, ...loc } }); // earlier arrival synced late
+        else if (cur.distanceM == null && distanceM != null) presence = await this.prisma.presence.update({ where, data: loc });
+        else return { presence: cur, changed: false };
+        break;
+      case 'VERIFYING':
+        presence = cur
+          ? await this.prisma.presence.update({ where, data: { stage: 'VERIFYING', method: inp.method, stageAt: inp.at, leftAt: null, ...(cur.stage === 'LEFT' ? { arrivedAt: inp.at, ...loc } : betterLoc(cur)) } })
+          : await this.prisma.presence.create({ data: { employeeId, date, stage: 'VERIFYING', method: inp.method, arrivedAt: inp.at, stageAt: inp.at, offline: !!inp.offline, ...loc } });
+        break;
+      case 'CANCELLED':
+        if (cur?.stage !== 'VERIFYING') return { presence: cur, changed: false };
+        presence = await this.prisma.presence.update({ where, data: { stage: 'ARRIVED', method: null, stageAt: inp.at } });
+        break;
+      case 'LEFT':
+        if (!cur || cur.stage === 'LEFT') return { presence: cur, changed: false };
+        presence = await this.prisma.presence.update({ where, data: { stage: 'LEFT', leftAt: inp.at, method: null, stageAt: inp.at } });
+        break;
+      default:
+        throw new BadRequestException('Unknown stage');
+    }
+    this.notify.emitAdmins('attendance', { employeeId, employeeCode: e.employeeCode, name: e.name, type: 'PRESENCE', stage: presence!.stage, at: inp.at });
+    return { presence, changed: true };
   }
 
   /** Recompute working/break minutes and final status from the day's events. */
