@@ -132,8 +132,10 @@ export class LeaveService {
   }
 
   async balance(employeeId: string, year: number, extraUsed: Record<number, number> = {}, excludeRequestId?: string) {
-    const { effective, joinedAt } = await this.policyFor(employeeId);
-    const startMonth = !joinedAt ? 1 : joinedAt.getUTCFullYear() === year ? joinedAt.getUTCMonth() + 1 : joinedAt.getUTCFullYear() > year ? 13 : 1;
+    const { effective } = await this.policyFor(employeeId);
+    // Every employee gets the full yearly total from January. (Employee.joinedAt is when they were added to the app,
+    // not their real joining date, so it is not used to cut the year.) A different amount: per-employee policy.
+    const startMonth = 1;
     const { used, lop, extra, wfh } = await this.byMonth(employeeId, year, excludeRequestId);
     for (const [m, n] of Object.entries(extraUsed)) used[+m] += n;
     return computeMonths(effective, startMonth, used, lop, extra, wfh);
