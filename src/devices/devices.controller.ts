@@ -41,6 +41,21 @@ export class DevicesController {
     return { ok: true, loggedOut: n, employee: e.employeeCode };
   }
 
+  /** Logs out one device of the employee; their token on that device stops working at once. */
+  @Post('employees/:id/devices/:deviceRowId/logout')
+  async logoutOne(@User() u: Principal, @Param('id') id: string, @Param('deviceRowId') rowId: string, @Body() b: { note?: string }) {
+    await this.employee(u, id);
+    const dev = await this.prisma.deviceRegistration.findFirst({ where: { id: rowId, employeeId: id } });
+    if (!dev) throw new NotFoundException();
+    if (dev.active) {
+      await this.prisma.deviceRegistration.update({ where: { id: dev.id }, data: { active: false, loggedOutAt: new Date() } });
+      await this.devices.event(id, 'ADMIN_LOGOUT', { deviceId: dev.deviceId, platform: dev.platform, model: dev.model ?? undefined, os: dev.os ?? undefined }, { note: b?.note?.slice(0, 500), byAdminId: u.id });
+      await this.notify.toEmployee(id, 'device_logout', 'You were logged out by your admin', `${b?.note ? `Note: ${b.note}. ` : ''}To log in again, send a login request from the app.`);
+    }
+    await audit(this.prisma, u, 'device.logout_one', id, { deviceRowId: rowId, note: b?.note });
+    return { ok: true };
+  }
+
   /** Every logged-in device, for the Devices & Logins page. */
   @Get('devices/active')
   active(@User() u: Principal) {

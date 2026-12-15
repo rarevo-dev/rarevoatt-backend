@@ -22,6 +22,7 @@ enum AttendanceStatus {
   LEAVE
   HOLIDAY
   WORKING
+  WFH
 }
 
 enum EventType {
@@ -127,6 +128,9 @@ model Employee {
   deviceEvents  DeviceEvent[]
   deviceRequests DeviceRequest[]
   visits        ClientVisit[]
+  /// Per-employee leave policy override; a missing key uses the global policy (Setting "leavePolicy").
+  /// { yearly?: number, monthly?: number | null, monthlyLimit?: number | null, carryForward?: boolean }
+  leavePolicy   Json?
   joinedAt      DateTime             @default(now())
   createdAt     DateTime             @default(now())
 }
@@ -274,6 +278,8 @@ model AttendancePhoto {
   createdAt DateTime        @default(now())
 }
 
+/// A reason an employee picks (Casual, Sick, Other...). All of them draw from one leave pool (see LeaveService);
+/// daysYear / carryForward / monthlyLimit / forAbsence are from the old per-type policy and are no longer used.
 model LeaveType {
   id       String         @id @default(uuid())
   name     String         @unique
@@ -288,8 +294,11 @@ model LeaveRequest {
   id          String      @id @default(uuid())
   employeeId  String
   employee    Employee    @relation(fields: [employeeId], references: [id], onDelete: Cascade)
-  leaveTypeId String
-  leaveType   LeaveType   @relation(fields: [leaveTypeId], references: [id])
+  kind        String      @default("LEAVE") // LEAVE (from the pool) | EXTRA (beyond the balance) | WFH (work from home)
+  leaveTypeId String?
+  leaveType   LeaveType?  @relation(fields: [leaveTypeId], references: [id])
+  extraPaid   Boolean?    // EXTRA, set at approval: true = paid on top of the balance, false = loss of pay
+  adminNote   String?
   fromDate    DateTime    @db.Date
   toDate      DateTime    @db.Date
   reason      String?

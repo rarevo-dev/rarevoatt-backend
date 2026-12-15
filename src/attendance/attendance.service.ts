@@ -431,7 +431,7 @@ export class AttendanceService {
       const holiday = await this.prisma.holiday.findUnique({ where: { date } });
       if (holiday) { if (!rec) await this.prisma.attendanceRecord.create({ data: { employeeId: e.id, officeId: e.officeId, date, status: 'HOLIDAY' } }); continue; }
       const leave = await this.prisma.leaveRequest.findFirst({ where: { employeeId: e.id, status: 'APPROVED', OR: [{ dates: { has: date } }, { dates: { isEmpty: true }, fromDate: { lte: date }, toDate: { gte: date } }] } });
-      if (leave) { if (!rec) await this.prisma.attendanceRecord.create({ data: { employeeId: e.id, officeId: e.officeId, date, status: 'LEAVE', leaveDeduct: leave.lopDates.some(d => +d === +date) ? 'LOP' : null } }); continue; }
+      if (leave) { if (!rec) await this.prisma.attendanceRecord.create({ data: { employeeId: e.id, officeId: e.officeId, date, status: leave.kind === 'WFH' ? 'WFH' : 'LEAVE', leaveDeduct: leave.kind !== 'WFH' && leave.lopDates.some(d => +d === +date) ? 'LOP' : null } }); continue; }
       const start = hm(s.startTime), end = hm(s.endTime);
       // Web app users can't get reminders scheduled on the phone: send "time to check in" at shift start.
       if (!rec && l.minutes >= start && l.minutes < start + 15) {

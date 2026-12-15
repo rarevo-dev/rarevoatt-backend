@@ -42,7 +42,7 @@ export class EmployeesController {
       this.leave.summary(id, year),
       this.prisma.leaveRequest.count({ where: { employeeId: id, status: 'PENDING', fromDate: { lt: to }, toDate: { gte: from } } }),
     ]);
-    const c: Record<string, number> = { PRESENT: 0, LATE: 0, ABSENT: 0, HALF_DAY: 0, LEAVE: 0, HOLIDAY: 0, WORKING: 0 };
+    const c: Record<string, number> = { PRESENT: 0, LATE: 0, ABSENT: 0, HALF_DAY: 0, LEAVE: 0, HOLIDAY: 0, WORKING: 0, WFH: 0 };
     let work = 0, late = 0, ot = 0, extra = 0, visit = 0, absentLop = 0, absentLeave = 0;
     for (const r of records) {
       c[r.status]++; work += r.workMinutes; late += r.lateMinutes; ot += r.overtimeMin; extra += r.extraMinutes; visit += r.visitMinutes;
@@ -53,7 +53,7 @@ export class EmployeesController {
     const leaveLop = leave.types.reduce((a: number, t: any) => a + (month ? pick(t).lop : t.lop), 0);
     return {
       employee: e, year, month,
-      counts: { present: c.PRESENT + c.LATE, late: c.LATE, absent: c.ABSENT, halfDay: c.HALF_DAY, leave: c.LEAVE, holiday: c.HOLIDAY, open: c.WORKING },
+      counts: { present: c.PRESENT + c.LATE, late: c.LATE, absent: c.ABSENT, halfDay: c.HALF_DAY, leave: c.LEAVE, holiday: c.HOLIDAY, open: c.WORKING, wfh: c.WFH },
       minutes: { work, late, overtime: ot, extra, visit },
       lop: { total: leaveLop + absentLop, fromLeave: leaveLop, fromAbsent: absentLop },
       leave: {

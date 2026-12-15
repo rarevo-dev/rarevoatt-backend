@@ -1,17 +1,15 @@
-import { BadRequestException, Body, Controller, Delete, Get, NotFoundException, Param, Patch, Post, Query } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, Get, NotFoundException, Param, Patch, Post, Put, Query } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../common/prisma.service';
 import { Kind, Principal, User, employeeScope } from '../common/auth.guard';
 import { NotificationsService } from '../notifications/notifications.service';
 import { audit } from '../common/audit';
 import { dateOnly } from '../common/time';
-import { LeaveService, requestDates } from './leave.service';
+import { LeaveService, cleanPolicy, requestDates } from './leave.service';
 
-const typeFields = (b: any) => ({
-  name: b.name, daysYear: b.daysYear !== undefined ? Math.max(0, +b.daysYear || 0) : undefined,
-  carryForward: b.carryForward !== undefined ? !!b.carryForward : undefined,
-  monthlyLimit: b.monthlyLimit === undefined ? undefined : b.monthlyLimit === null || b.monthlyLimit === '' ? null : Math.max(0, +b.monthlyLimit),
-  forAbsence: b.forAbsence !== undefined ? !!b.forAbsence : undefined,
-});
+const KINDS = ['LEAVE', 'EXTRA', 'WFH'] as const;
+type ReqKind = typeof KINDS[number];
+const kindLabel = (k: string, type?: string | null) => (k === 'WFH' ? 'work from home' : k === 'EXTRA' ? `extra leave${type ? ` (${type})` : ''}` : type || 'leave');
 
 /** Dates from the app: a list of days, or a from–to range (older app versions). */
 function datesFrom(b: { dates?: string[]; fromDate?: string; toDate?: string }) {
@@ -29,31 +27,78 @@ function datesFrom(b: { dates?: string[]; fromDate?: string; toDate?: string }) 
 export class LeaveController {
   constructor(private prisma: PrismaService, private notify: NotificationsService, private leave: LeaveService) {}
 
-  @Get('types') types() { return this.prisma.leaveType.findMany({ orderBy: { name: 'asc' } }); }
+  /** Reasons employees pick (Casual, Sick, Other...). All draw from the one leave pool. */
+  @Get('types') types() { return this.prisma.leaveType.findMany({ orderBy: { name: 'asc' }, select: { id: true, name: true } }); }
 
   @Kind('admin') @Post('types')
   async addType(@User() u: Principal, @Body() b: any) {
-    if (!b.name) throw new BadRequestException('Name is required');
-    if (b.forAbsence) await this.prisma.leaveType.updateMany({ data: { forAbsence: false } });
-    const t = await this.prisma.leaveType.create({ data: { ...typeFields(b), daysYear: Math.max(0, +b.daysYear || 12) } as any });
-    await audit(this.prisma, u, 'leave.type_create', t.id, b);
+    const name = typeof b?.name === 'string' ? b.name.trim().slice(0, 60) : '';
+    if (!name) throw new BadRequestException('Name is required');
+    const t = await this.prisma.leaveType.create({ data: { name, daysYear: 0 } });
+    await audit(this.prisma, u, 'leave.type_create', t.id, { name });
     return t;
   }
 
   @Kind('admin') @Patch('types/:id')
   async updateType(@User() u: Principal, @Param('id') id: string, @Body() b: any) {
-    if (b.forAbsence) await this.prisma.leaveType.updateMany({ where: { id: { not: id } }, data: { forAbsence: false } });
-    const t = await this.prisma.leaveType.update({ where: { id }, data: typeFields(b) });
-    await audit(this.prisma, u, 'leave.type_update', id, b);
+    const name = typeof b?.name === 'string' ? b.name.trim().slice(0, 60) : '';
+    if (!name) throw new BadRequestException('Name is required');
+    const t = await this.prisma.leaveType.update({ where: { id }, data: { name } });
+    await audit(this.prisma, u, 'leave.type_update', id, { name });
     return t;
   }
 
   @Kind('admin') @Delete('types/:id')
   async deleteType(@User() u: Principal, @Param('id') id: string) {
-    if (await this.prisma.leaveRequest.count({ where: { leaveTypeId: id } })) throw new BadRequestException('This leave type has requests. Set its days to 0 instead.');
+    if (await this.prisma.leaveRequest.count({ where: { leaveTypeId: id } })) throw new BadRequestException('This reason is used by earlier requests, so it can\'t be deleted.');
     await this.prisma.leaveType.delete({ where: { id } });
     await audit(this.prisma, u, 'leave.type_delete', id);
     return { ok: true };
+  }
+
+  /** The company leave pool: yearly days, per month (null = yearly / 12), monthly limit, carry forward. */
+  @Get('policy')
+  async policy() { return { ...(await this.leave.globalPolicy()), absentUsesLeave: await this.leave.setting('absentUsesLeave', true) }; }
+
+  @Kind('admin') @Put('policy')
+  async savePolicy(@User() u: Principal, @Body() b: any) {
+    const p = { ...(await this.leave.globalPolicy()), ...cleanPolicy(b) };
+    await this.prisma.setting.upsert({ where: { key: 'leavePolicy' }, create: { key: 'leavePolicy', value: p as any }, update: { value: p as any } });
+    if (typeof b?.absentUsesLeave === 'boolean') await this.prisma.setting.upsert({ where: { key: 'absentUsesLeave' }, create: { key: 'absentUsesLeave', value: b.absentUsesLeave }, update: { value: b.absentUsesLeave } });
+    await audit(this.prisma, u, 'leave.policy_update', undefined, b);
+    return this.policy();
+  }
+
+  /** One employee's policy: company values, their own changes (override) and the result. */
+  @Kind('admin') @Get('policy/:employeeId')
+  async employeePolicy(@User() u: Principal, @Param('employeeId') id: string) {
+    await this.scoped(u, id);
+    const { global, override, effective } = await this.leave.policyFor(id);
+    return { global, override, effective };
+  }
+
+  /** Sets this employee's own values. Keys left out use the company policy; an empty body resets everything. */
+  @Kind('admin') @Put('policy/:employeeId')
+  async saveEmployeePolicy(@User() u: Principal, @Param('employeeId') id: string, @Body() b: any) {
+    await this.scoped(u, id);
+    const o = cleanPolicy(b);
+    await this.prisma.employee.update({ where: { id }, data: { leavePolicy: Object.keys(o).length ? (o as any) : Prisma.DbNull } });
+    await audit(this.prisma, u, 'leave.employee_policy', id, o);
+    return this.employeePolicy(u, id);
+  }
+
+  /** Balance of every employee (for the employee list). */
+  @Kind('admin') @Get('balances')
+  async balances(@User() u: Principal, @Query('year') year?: string) {
+    const y = +(year || new Date().getUTCFullYear());
+    const emps = await this.prisma.employee.findMany({ where: { ...employeeScope(u) }, select: { id: true } });
+    return Promise.all(emps.map(e => this.leave.brief(e.id, y)));
+  }
+
+  private async scoped(u: Principal, id: string) {
+    const e = await this.prisma.employee.findFirst({ where: { id, ...employeeScope(u) } });
+    if (!e) throw new NotFoundException();
+    return e;
   }
 
   /** Employee: yearly leave, used, remaining this month, loss of pay. */
@@ -62,37 +107,53 @@ export class LeaveController {
 
   @Kind('admin') @Get('summary/:employeeId')
   async summary(@User() u: Principal, @Param('employeeId') id: string, @Query('year') year?: string) {
-    if (!(await this.prisma.employee.findFirst({ where: { id, ...employeeScope(u) } }))) throw new NotFoundException();
+    await this.scoped(u, id);
     return this.leave.summary(id, +(year || new Date().getUTCFullYear()));
   }
 
   /** Employee: before sending, how many of these days are paid and how many loss of pay. */
   @Kind('employee') @Post('preview')
-  async preview(@User() u: Principal, @Body() b: { leaveTypeId: string; dates?: string[]; fromDate?: string; toDate?: string }) {
-    const { days, paid, lop } = await this.leave.split(u.id, b.leaveTypeId, datesFrom(b));
+  async preview(@User() u: Principal, @Body() b: { kind?: string; dates?: string[]; fromDate?: string; toDate?: string }) {
+    if (b.kind && b.kind !== 'LEAVE') { const days = await this.leave.workingDays(u.id, datesFrom(b)); return { days: days.length, paid: 0, lop: 0, paidDates: [], lopDates: [], skipped: datesFrom(b).length - days.length }; }
+    const { days, paid, lop } = await this.leave.split(u.id, datesFrom(b));
     return { days: days.length, paid: paid.length, lop: lop.length, paidDates: paid, lopDates: lop, skipped: datesFrom(b).length - days.length };
   }
 
   @Get('requests')
-  list(@User() u: Principal, @Query() q: { status?: string; employeeId?: string }) {
+  list(@User() u: Principal, @Query() q: { status?: string; employeeId?: string; kind?: string }) {
     const where: any = u.kind === 'employee' ? { employeeId: u.id } : { employee: employeeScope(u), employeeId: q.employeeId || undefined };
     if (q.status) where.status = q.status;
+    if (q.kind) where.kind = q.kind;
     return this.prisma.leaveRequest.findMany({ where, include: { leaveType: true, employee: { select: { name: true, employeeCode: true } } }, orderBy: { createdAt: 'desc' } });
   }
 
+  /**
+   * LEAVE: paid from the pool where the month allows it, the rest loss of pay (needs acceptLop).
+   * EXTRA: more leave than the balance allows (e.g. sick); reason needed; the admin decides paid or loss of pay.
+   * WFH: work from home on these days; reason needed.
+   */
   @Kind('employee') @Post('requests')
-  async request(@User() u: Principal, @Body() b: { leaveTypeId: string; dates?: string[]; fromDate?: string; toDate?: string; reason?: string; acceptLop?: boolean }) {
+  async request(@User() u: Principal, @Body() b: { kind?: string; leaveTypeId?: string; dates?: string[]; fromDate?: string; toDate?: string; reason?: string; acceptLop?: boolean }) {
+    const kind: ReqKind = KINDS.includes(b.kind as any) ? (b.kind as ReqKind) : 'LEAVE';
+    const reason = typeof b.reason === 'string' ? b.reason.trim().slice(0, 1000) : '';
+    if (kind !== 'LEAVE' && reason.length < 3) throw new BadRequestException(kind === 'WFH' ? 'Write why you need to work from home' : 'Write the reason for the extra leave');
+    const type = b.leaveTypeId ? await this.prisma.leaveType.findUnique({ where: { id: b.leaveTypeId } }) : null;
+    if (b.leaveTypeId && !type) throw new BadRequestException('Unknown leave reason');
+    if (kind === 'EXTRA' && !type) throw new BadRequestException('Choose the kind of leave (e.g. Sick, Other)');
     const all = datesFrom(b);
-    const { days, paid, lop } = await this.leave.split(u.id, b.leaveTypeId, all);
+    let days: string[], paid: string[] = [], lop: string[] = [];
+    if (kind === 'LEAVE') ({ days, paid, lop } = await this.leave.split(u.id, all));
+    else days = await this.leave.workingDays(u.id, all);
     if (!days.length) throw new BadRequestException('The chosen days are holidays or weekly offs');
     const overlap = await this.prisma.leaveRequest.findFirst({ where: { employeeId: u.id, status: { in: ['PENDING', 'APPROVED'] }, OR: [{ dates: { hasSome: days.map(dateOnly) } }, { dates: { isEmpty: true }, fromDate: { lte: dateOnly(days[days.length - 1]) }, toDate: { gte: dateOnly(days[0]) } }] } });
-    if (overlap) throw new BadRequestException('You already have a leave request on one of these days');
+    if (overlap) throw new BadRequestException(`You already have a ${kindLabel(overlap.kind)} request on one of these days`);
     if (lop.length && !b.acceptLop && b.dates) throw new BadRequestException(`${lop.length} of these days would be loss of pay. Confirm to send.`);
     const r = await this.prisma.leaveRequest.create({
-      data: { employeeId: u.id, leaveTypeId: b.leaveTypeId, dates: days.map(dateOnly), fromDate: dateOnly(days[0]), toDate: dateOnly(days[days.length - 1]), reason: b.reason?.slice(0, 1000), paidDays: paid.length, lopDays: lop.length, lopDates: lop.map(dateOnly) },
+      data: { employeeId: u.id, kind, leaveTypeId: kind === 'WFH' ? null : type?.id ?? null, dates: days.map(dateOnly), fromDate: dateOnly(days[0]), toDate: dateOnly(days[days.length - 1]), reason: reason || null, paidDays: paid.length, lopDays: lop.length, lopDates: lop.map(dateOnly) },
       include: { employee: true, leaveType: true },
     });
-    await this.notify.toAdmins('leave_request', 'New leave request', `${r.employee.name} (${r.employee.employeeCode}) requested ${r.leaveType.name} for ${days.length} day(s): ${days.join(', ')}${lop.length ? ` (${lop.length} loss of pay)` : ''}.`);
+    const title = kind === 'WFH' ? 'New work from home request' : kind === 'EXTRA' ? 'New extra leave request' : 'New leave request';
+    await this.notify.toAdmins(kind === 'WFH' ? 'wfh_request' : 'leave_request', title, `${r.employee.name} (${r.employee.employeeCode}) asked for ${kindLabel(kind, r.leaveType?.name)} on ${days.length} day(s): ${days.join(', ')}${lop.length ? ` (${lop.length} loss of pay)` : ''}${reason ? `. Reason: ${reason.slice(0, 160)}` : ''}.`);
     return r;
   }
 
@@ -106,27 +167,41 @@ export class LeaveController {
     return { ok: true };
   }
 
-  /** Approve: the paid / loss-of-pay split is worked out again with today's balance; absent days on those dates become leave. */
+  /**
+   * Approve LEAVE: the paid / loss-of-pay split is worked out again with today's balance.
+   * Approve EXTRA: `extraPaid` true = paid on top of the balance, false = loss of pay.
+   * Approve WFH: those days count as work from home. Absent days on approved dates are corrected.
+   */
   @Kind('admin') @Patch('requests/:id')
-  async decide(@User() u: Principal, @Param('id') id: string, @Body() b: { status: 'APPROVED' | 'REJECTED'; note?: string }) {
+  async decide(@User() u: Principal, @Param('id') id: string, @Body() b: { status: 'APPROVED' | 'REJECTED'; note?: string; extraPaid?: boolean }) {
     if (!['APPROVED', 'REJECTED'].includes(b?.status)) throw new BadRequestException('status must be APPROVED or REJECTED');
-    const cur = await this.prisma.leaveRequest.findUnique({ where: { id }, include: { employee: true } });
+    const cur = await this.prisma.leaveRequest.findUnique({ where: { id }, include: { employee: true, leaveType: true } });
     if (!cur || !(await this.prisma.employee.findFirst({ where: { id: cur.employeeId, ...employeeScope(u) } }))) throw new NotFoundException();
-    let data: any = { status: b.status, decidedBy: u.id, decidedAt: new Date() };
+    if (cur.status !== 'PENDING') throw new BadRequestException('This request was already decided');
+    const note = typeof b.note === 'string' && b.note.trim() ? b.note.trim().slice(0, 500) : null;
+    let data: any = { status: b.status, decidedBy: u.id, decidedAt: new Date(), adminNote: note };
     let paid: string[] = [], lop: string[] = [];
+    const days = await this.leave.workingDays(cur.employeeId, requestDates(cur));
     if (b.status === 'APPROVED') {
-      ({ paid, lop } = await this.leave.split(cur.employeeId, cur.leaveTypeId, requestDates(cur), id));
+      if (cur.kind === 'LEAVE') ({ paid, lop } = await this.leave.split(cur.employeeId, requestDates(cur), id));
+      else if (cur.kind === 'EXTRA') {
+        if (typeof b.extraPaid !== 'boolean') throw new BadRequestException('Choose paid or loss of pay');
+        if (b.extraPaid) paid = days; else lop = days;
+        data.extraPaid = b.extraPaid;
+      }
       data = { ...data, paidDays: paid.length, lopDays: lop.length, lopDates: lop.map(dateOnly) };
     }
     const r = await this.prisma.leaveRequest.update({ where: { id }, data });
     if (b.status === 'APPROVED') {
-      for (const d of [...paid, ...lop]) {
-        await this.prisma.attendanceRecord.updateMany({ where: { employeeId: r.employeeId, date: dateOnly(d), checkIn: null, status: { in: ['ABSENT', 'LEAVE'] } }, data: { status: 'LEAVE', leaveDeduct: lop.includes(d) ? 'LOP' : null } });
+      for (const d of days) {
+        if (cur.kind === 'WFH') await this.prisma.attendanceRecord.updateMany({ where: { employeeId: r.employeeId, date: dateOnly(d), checkIn: null, status: 'ABSENT' }, data: { status: 'WFH', leaveDeduct: null } });
+        else await this.prisma.attendanceRecord.updateMany({ where: { employeeId: r.employeeId, date: dateOnly(d), checkIn: null, status: { in: ['ABSENT', 'LEAVE'] } }, data: { status: 'LEAVE', leaveDeduct: lop.includes(d) ? 'LOP' : null } });
       }
     }
-    const days = paid.length + lop.length;
-    await this.notify.toEmployee(r.employeeId, b.status === 'APPROVED' ? 'leave_approved' : 'leave_rejected', `Leave ${b.status.toLowerCase()}`,
-      b.status === 'APPROVED' ? `Your leave for ${days} day(s) was approved${lop.length ? `: ${paid.length} paid, ${lop.length} loss of pay` : ''}.${b.note ? ` Note: ${b.note}` : ''}` : `Your leave request was rejected.${b.note ? ` Note: ${b.note}` : ''}`);
+    const what = kindLabel(cur.kind, cur.leaveType?.name);
+    const detail = b.status !== 'APPROVED' ? '' : cur.kind === 'WFH' ? '' : cur.kind === 'EXTRA' ? (b.extraPaid ? ': paid' : ': loss of pay') : lop.length ? `: ${paid.length} paid, ${lop.length} loss of pay` : '';
+    await this.notify.toEmployee(r.employeeId, `${cur.kind === 'WFH' ? 'wfh' : 'leave'}_${b.status.toLowerCase()}`, `${what[0].toUpperCase()}${what.slice(1)} ${b.status.toLowerCase()}`,
+      `Your ${what} request for ${days.length} day(s) was ${b.status.toLowerCase()}${detail}.${note ? ` Note: ${note}` : ''}`);
     await audit(this.prisma, u, 'leave.decide', id, b);
     return r;
   }
