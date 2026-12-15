@@ -9,6 +9,13 @@ import { DevicesService, describe, deviceFrom } from '../devices/devices.service
 import { NotificationsService } from '../notifications/notifications.service';
 
 export const clientIp = (req: Request) => String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || '').split(',')[0].trim() || undefined;
+/** "Chrome on Windows" from a browser user agent. */
+export function browserName(ua: string) {
+  if (!ua) return 'Unknown device';
+  const b = /Edg\//.test(ua) ? 'Edge' : /OPR\//.test(ua) ? 'Opera' : /Firefox\//.test(ua) ? 'Firefox' : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : 'Browser';
+  const os = /Windows/.test(ua) ? 'Windows' : /iPhone|iPad/.test(ua) ? 'iOS' : /Android/.test(ua) ? 'Android' : /Mac OS X/.test(ua) ? 'macOS' : /Linux/.test(ua) ? 'Linux' : '';
+  return os ? `${b} on ${os}` : b;
+}
 export const mapLink = (lat: number, lng: number) => `https://maps.google.com/?q=${lat},${lng}`;
 
 @Controller('auth')
@@ -16,11 +23,13 @@ export class AuthController {
   constructor(private prisma: PrismaService, private jwt: JwtService, private devices: DevicesService, private notify: NotificationsService) {}
 
   @Public() @Post('admin/login')
-  async adminLogin(@Body() b: { email: string; password: string }) {
+  async adminLogin(@Body() b: { email: string; password: string }, @Req() req: Request) {
     const a = await this.prisma.admin.findUnique({ where: { email: (b.email || '').toLowerCase() } });
     if (!a || !a.active || !(await bcrypt.compare(b.password || '', a.passwordHash))) throw new UnauthorizedException('Invalid email or password');
-    await audit(this.prisma, { kind: 'admin', id: a.id, role: a.role, officeIds: null }, 'admin.login');
-    return { token: await this.jwt.signAsync({ sub: a.id, kind: 'admin' }, { expiresIn: '12h' }), admin: { id: a.id, name: a.name, email: a.email, role: a.role } };
+    const ua = String(req.headers['user-agent'] || '').slice(0, 400);
+    const sess = await this.prisma.adminSession.create({ data: { adminId: a.id, userAgent: ua || null, device: browserName(ua), ip: clientIp(req), expiresAt: new Date(Date.now() + 12 * 3600e3) } });
+    await audit(this.prisma, { kind: 'admin', id: a.id, role: a.role, officeIds: null }, 'admin.login', sess.id, { device: sess.device, ip: sess.ip });
+    return { token: await this.jwt.signAsync({ sub: a.id, kind: 'admin', sid: sess.id }, { expiresIn: '12h' }), admin: { id: a.id, name: a.name, email: a.email, role: a.role } };
   }
 
   private async checkEmployee(b: { employeeCode: string; password: string }) {
@@ -102,6 +111,7 @@ export class AuthController {
 
   @AllowPasswordChange() @Post('logout')
   async logout(@User() u: Principal, @Body() b: any, @Req() req: Request) {
+    if (u.kind === 'admin' && u.sessionId) await this.prisma.adminSession.updateMany({ where: { id: u.sessionId, revokedAt: null }, data: { revokedAt: new Date(), revokedBy: u.id } });
     if (u.kind === 'employee') {
       const d = deviceFrom({ ...b, deviceId: b.deviceId || u.deviceId }, clientIp(req));
       if (d) {
