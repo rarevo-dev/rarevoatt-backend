@@ -50,6 +50,26 @@ m = computeMonths(DEFAULT_POLICY, 1, used({ 1: 3 }));
 assert.equal(D(m)[0].remaining, 0); assert.equal(D(m)[1].usable, 0); assert.equal(D(m)[2].usable, 0.5);
 assert.equal(yearTotals(m, 12).remainingThisMonth, 11); assert.equal(yearTotals(m, 12).remainingYear, 11);
 
+// The real request split: a day is paid if that month still has 1 day left, otherwise loss of pay.
+function split(p: any, asks: Record<number, number>) {
+  const usedN = Array(13).fill(0), lop = Array(13).fill(0);
+  for (let mm = 1; mm <= 12; mm++) for (let k = 0; k < (asks[mm] || 0); k++) {
+    if (raw(p, 1, usedN)[mm - 1].remaining >= 1 - 1e-9) usedN[mm]++; else lop[mm]++;
+  }
+  return { usedN, lop, months: D(raw(p, 1, usedN, lop)) };
+}
+// 4 days in January with 1.17 built up: 1 paid, 3 loss of pay; February starts again with 1.17 + 0.17.
+let sp = split(DEFAULT_POLICY, { 1: 4 });
+assert.equal(sp.usedN[1], 1); assert.equal(sp.lop[1], 3); assert.equal(sp.months[1].usable, 1.33);
+// Nothing in January: February has 2.33, so 2 days are paid.
+sp = split(DEFAULT_POLICY, { 2: 2 });
+assert.equal(sp.usedN[2], 2); assert.equal(sp.lop[2], 0); assert.equal(sp.months[2].carriedIn, 0.33);
+// 1.5 a month (18 a year): nothing in January, 3 days in February are all paid.
+sp = split({ ...DEFAULT_POLICY, yearly: 18 }, { 2: 3 });
+assert.equal(sp.usedN[2], 3); assert.equal(sp.lop[2], 0);
+// A new year starts fresh: January only has its own 1.17 (nothing carried from December).
+assert.equal(D(raw(DEFAULT_POLICY, 1, used({})))[0].carriedIn, 0);
+
 // Policy cleaning: null monthly = auto, '' limit = no limit, bad values ignored.
 assert.deepEqual(cleanPolicy({ yearly: '16', monthly: null, monthlyLimit: '', carryForward: false, junk: 1 }), { yearly: 16, monthly: null, monthlyLimit: null, carryForward: false });
 assert.deepEqual(cleanPolicy({ yearly: -2, monthly: 'x' }), {});
