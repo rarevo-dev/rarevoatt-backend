@@ -4,6 +4,7 @@ import { randomInt } from 'crypto';
 import { PrismaService } from '../common/prisma.service';
 import { Kind, Principal, User, employeeScope } from '../common/auth.guard';
 import { audit } from '../common/audit';
+import { LeaveService } from '../leave/leave.service';
 import { DevicesService } from '../devices/devices.service';
 
 function tempPassword() {
@@ -17,7 +18,7 @@ function tempPassword() {
 
 @Kind('admin') @Controller('employees')
 export class EmployeesController {
-  constructor(private prisma: PrismaService, private devices: DevicesService) {}
+  constructor(private prisma: PrismaService, private devices: DevicesService, private leave: LeaveService) {}
 
   @Get()
   list(@User() u: Principal, @Query() q: { search?: string; departmentId?: string; officeId?: string; active?: string; sort?: string }) {
@@ -28,6 +29,41 @@ export class EmployeesController {
     if (q.active) where.active = q.active === 'true';
     const [field, dir] = (q.sort || 'createdAt:desc').split(':');
     return this.prisma.employee.findMany({ where, orderBy: { [field]: dir === 'asc' ? 'asc' : 'desc' }, include: { department: true, office: { select: { id: true, name: true } }, shift: { select: { id: true, name: true } }, devices: { where: { active: true }, select: { model: true, os: true, platform: true, lastSeen: true } } } });
+  }
+
+  /** Employee dashboard: attendance counts for a month or whole year, with leave and loss of pay from the leave engine. */
+  @Get(':id/summary')
+  async summary(@User() u: Principal, @Param('id') id: string, @Query('year') y?: string, @Query('month') m?: string) {
+    const e = await this.get(u, id);
+    const year = +(y || new Date().getUTCFullYear()), month = m ? +m : 0;
+    const from = new Date(Date.UTC(year, month ? month - 1 : 0, 1)), to = new Date(Date.UTC(year, month || 12, 1));
+    const [records, leave, pending] = await Promise.all([
+      this.prisma.attendanceRecord.findMany({ where: { employeeId: id, date: { gte: from, lt: to } }, orderBy: { date: 'desc' } }),
+      this.leave.summary(id, year),
+      this.prisma.leaveRequest.count({ where: { employeeId: id, status: 'PENDING', fromDate: { lt: to }, toDate: { gte: from } } }),
+    ]);
+    const c: Record<string, number> = { PRESENT: 0, LATE: 0, ABSENT: 0, HALF_DAY: 0, LEAVE: 0, HOLIDAY: 0, WORKING: 0 };
+    let work = 0, late = 0, ot = 0, extra = 0, visit = 0, absentLop = 0, absentLeave = 0;
+    for (const r of records) {
+      c[r.status]++; work += r.workMinutes; late += r.lateMinutes; ot += r.overtimeMin; extra += r.extraMinutes; visit += r.visitMinutes;
+      if (r.status === 'ABSENT') r.leaveDeduct === 'LEAVE' ? absentLeave++ : absentLop++;
+    }
+    const pick = (t: any) => month ? t.months[month - 1] : null;
+    const leaveUsed = leave.types.reduce((a: number, t: any) => a + (month ? pick(t).used : t.used), 0);
+    const leaveLop = leave.types.reduce((a: number, t: any) => a + (month ? pick(t).lop : t.lop), 0);
+    return {
+      employee: e, year, month,
+      counts: { present: c.PRESENT + c.LATE, late: c.LATE, absent: c.ABSENT, halfDay: c.HALF_DAY, leave: c.LEAVE, holiday: c.HOLIDAY, open: c.WORKING },
+      minutes: { work, late, overtime: ot, extra, visit },
+      lop: { total: leaveLop + absentLop, fromLeave: leaveLop, fromAbsent: absentLop },
+      leave: {
+        used: leaveUsed, pending, absentUsedLeave: absentLeave,
+        yearly: leave.totalYearly, usedYear: leave.totalUsed,
+        types: leave.types.map((t: any) => ({ id: t.id, name: t.name, yearly: t.yearly, used: month ? pick(t).used : t.used, lop: month ? pick(t).lop : t.lop,
+          remaining: month ? pick(t).remaining : t.remainingYear, remainingYear: t.remainingYear })),
+      },
+      records,
+    };
   }
 
   @Get(':id')
@@ -91,7 +127,7 @@ export class EmployeesController {
 
 @Kind('admin') @Controller('departments')
 export class DepartmentsController {
-  constructor(private prisma: PrismaService) {}
+  constructor(private prisma: PrismaService, private leave: LeaveService) {}
   @Get() list() { return this.prisma.department.findMany({ orderBy: { name: 'asc' }, include: { _count: { select: { employees: true } } } }); }
   @Post() create(@Body() b: { name: string }) { return this.prisma.department.create({ data: { name: b.name } }); }
   @Patch(':id') update(@Param('id') id: string, @Body() b: { name: string }) { return this.prisma.department.update({ where: { id }, data: { name: b.name } }); }
