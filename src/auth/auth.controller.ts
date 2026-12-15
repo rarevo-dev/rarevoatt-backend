@@ -1,21 +1,15 @@
-import { Body, Controller, Get, Post, Req, UnauthorizedException, BadRequestException, ConflictException } from '@nestjs/common';
+import { Body, Controller, Get, Param, Post, Req, NotFoundException, UnauthorizedException, BadRequestException, ConflictException } from '@nestjs/common';
 import { Request } from 'express';
 import { JwtService } from '@nestjs/jwt';
 import * as bcrypt from 'bcryptjs';
 import { PrismaService } from '../common/prisma.service';
 import { AllowPasswordChange, Principal, Public, User } from '../common/auth.guard';
 import { audit } from '../common/audit';
+import { permsFor, uaLabel } from '../common/permissions';
 import { DevicesService, describe, deviceFrom } from '../devices/devices.service';
 import { NotificationsService } from '../notifications/notifications.service';
 
 export const clientIp = (req: Request) => String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || '').split(',')[0].trim() || undefined;
-/** "Chrome on Windows" from a browser user agent. */
-export function browserName(ua: string) {
-  if (!ua) return 'Unknown device';
-  const b = /Edg\//.test(ua) ? 'Edge' : /OPR\//.test(ua) ? 'Opera' : /Firefox\//.test(ua) ? 'Firefox' : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : 'Browser';
-  const os = /Windows/.test(ua) ? 'Windows' : /iPhone|iPad/.test(ua) ? 'iOS' : /Android/.test(ua) ? 'Android' : /Mac OS X/.test(ua) ? 'macOS' : /Linux/.test(ua) ? 'Linux' : '';
-  return os ? `${b} on ${os}` : b;
-}
 export const mapLink = (lat: number, lng: number) => `https://maps.google.com/?q=${lat},${lng}`;
 
 @Controller('auth')
@@ -24,12 +18,31 @@ export class AuthController {
 
   @Public() @Post('admin/login')
   async adminLogin(@Body() b: { email: string; password: string }, @Req() req: Request) {
-    const a = await this.prisma.admin.findUnique({ where: { email: (b.email || '').toLowerCase() } });
-    if (!a || !a.active || !(await bcrypt.compare(b.password || '', a.passwordHash))) throw new UnauthorizedException('Invalid email or password');
-    const ua = String(req.headers['user-agent'] || '').slice(0, 400);
-    const sess = await this.prisma.adminSession.create({ data: { adminId: a.id, userAgent: ua || null, device: browserName(ua), ip: clientIp(req), expiresAt: new Date(Date.now() + 12 * 3600e3) } });
-    await audit(this.prisma, { kind: 'admin', id: a.id, role: a.role, officeIds: null }, 'admin.login', sess.id, { device: sess.device, ip: sess.ip });
-    return { token: await this.jwt.signAsync({ sub: a.id, kind: 'admin', sid: sess.id }, { expiresIn: '12h' }), admin: { id: a.id, name: a.name, email: a.email, role: a.role } };
+    const a = await this.prisma.admin.findUnique({ where: { email: (b.email || '').toLowerCase() }, include: { customRole: true } });
+    const ip = clientIp(req), userAgent = String(req.headers['user-agent'] || '').slice(0, 400);
+    if (!a || !a.active || !(await bcrypt.compare(b.password || '', a.passwordHash))) {
+      if (a) await audit(this.prisma, { kind: 'admin', id: a.id, role: a.role, officeIds: null }, 'admin.login_failed', a.id, { ip, device: uaLabel(userAgent) });
+      throw new UnauthorizedException('Invalid email or password');
+    }
+    const s = await this.prisma.adminSession.create({ data: { adminId: a.id, ip, userAgent, device: uaLabel(userAgent), expiresAt: new Date(Date.now() + 12 * 3600_000) } });
+    await audit(this.prisma, { kind: 'admin', id: a.id, role: a.role, officeIds: null }, 'admin.login', a.id, { ip, device: s.device });
+    return { token: await this.jwt.signAsync({ sub: a.id, kind: 'admin', sid: s.id }, { expiresIn: '12h' }), admin: { id: a.id, name: a.name, email: a.email, role: a.role, roleName: a.customRole?.name, perms: permsFor(a.role, a.customRole) } };
+  }
+
+  /** The signed-in admin's own logins (this browser is marked current). */
+  @Get('admin/sessions')
+  async mySessions(@User() u: Principal) {
+    if (u.kind !== 'admin') throw new UnauthorizedException();
+    const list = await this.prisma.adminSession.findMany({ where: { adminId: u.id }, orderBy: { createdAt: 'desc' }, take: 50, select: { id: true, ip: true, device: true, createdAt: true, lastSeen: true, expiresAt: true, endedAt: true, endReason: true } });
+    return list.map(s => ({ ...s, current: s.id === u.sid, active: !s.endedAt && s.expiresAt > new Date() }));
+  }
+
+  @Post('admin/sessions/:id/end')
+  async endMySession(@User() u: Principal, @Param('id') id: string) {
+    if (u.kind !== 'admin') throw new UnauthorizedException();
+    const r = await this.prisma.adminSession.updateMany({ where: { id, adminId: u.id, endedAt: null }, data: { endedAt: new Date(), endReason: 'Logged out by you from another device' } });
+    if (!r.count) throw new NotFoundException();
+    return { ok: true };
   }
 
   private async checkEmployee(b: { employeeCode: string; password: string }) {
@@ -111,7 +124,7 @@ export class AuthController {
 
   @AllowPasswordChange() @Post('logout')
   async logout(@User() u: Principal, @Body() b: any, @Req() req: Request) {
-    if (u.kind === 'admin' && u.sessionId) await this.prisma.adminSession.updateMany({ where: { id: u.sessionId, revokedAt: null }, data: { revokedAt: new Date(), revokedBy: u.id } });
+    if (u.kind === 'admin' && u.sid) await this.prisma.adminSession.updateMany({ where: { id: u.sid, endedAt: null }, data: { endedAt: new Date(), endReason: 'Logged out' } });
     if (u.kind === 'employee') {
       const d = deviceFrom({ ...b, deviceId: b.deviceId || u.deviceId }, clientIp(req));
       if (d) {
@@ -125,7 +138,10 @@ export class AuthController {
 
   @AllowPasswordChange() @Get('me')
   async me(@User() u: Principal) {
-    if (u.kind === 'admin') return this.prisma.admin.findUnique({ where: { id: u.id }, select: { id: true, name: true, email: true, role: true } });
+    if (u.kind === 'admin') {
+      const a = await this.prisma.admin.findUnique({ where: { id: u.id }, select: { id: true, name: true, email: true, role: true, customRole: { select: { name: true } } } });
+      return { ...a, roleName: a?.customRole?.name, perms: u.perms ?? null };
+    }
     return this.prisma.employee.findUnique({ where: { id: u.id }, include: { department: true, office: true, shift: true, credential: { select: { mustChangePassword: true } } } });
   }
 }

@@ -2,9 +2,10 @@ import { CanActivate, ExecutionContext, Injectable, SetMetadata, UnauthorizedExc
 import { Reflector } from '@nestjs/core';
 import { JwtService } from '@nestjs/jwt';
 import { PrismaService } from './prisma.service';
+import { allowed, permsFor, sectionOf } from './permissions';
 
 export type Principal =
-  | { kind: 'admin'; id: string; role: string; officeIds: string[] | null; sessionId?: string }
+  | { kind: 'admin'; id: string; role: string; officeIds: string[] | null; perms?: string[] | null; sid?: string }
   | { kind: 'employee'; id: string; deviceId?: string };
 
 export const Kind = (...kinds: ('admin' | 'employee')[]) => SetMetadata('kinds', kinds);
@@ -26,14 +27,17 @@ export class AuthGuard implements CanActivate {
     try { p = await this.jwt.verifyAsync(token); } catch { throw new UnauthorizedException(); }
 
     if (p.kind === 'admin') {
-      const a = await this.prisma.admin.findUnique({ where: { id: p.sub }, include: { offices: true } });
+      const a = await this.prisma.admin.findUnique({ where: { id: p.sub }, include: { offices: true, customRole: true } });
       if (!a || !a.active) throw new UnauthorizedException();
-      // Every admin login is a session on one browser/device; a super admin can log any of them out.
-      if (!p.sid) throw new UnauthorizedException('Please log in again');
-      const sess = await this.prisma.adminSession.findUnique({ where: { id: p.sid } });
-      if (!sess || sess.adminId !== a.id || sess.revokedAt || sess.expiresAt < new Date()) throw new UnauthorizedException('SESSION_LOGGED_OUT');
-      if (Date.now() - +sess.lastSeen > 5 * 60e3) await this.prisma.adminSession.update({ where: { id: sess.id }, data: { lastSeen: new Date() } }).catch(() => undefined);
-      req.user = { kind: 'admin', id: a.id, role: a.role, officeIds: a.role === 'SUPER_ADMIN' || a.offices.length === 0 ? null : a.offices.map(o => o.id), sessionId: sess.id };
+      // Each login is a session: logging out, or a super admin ending it, stops this token.
+      if (!p.sid) throw new UnauthorizedException('SESSION_EXPIRED');
+      const s = await this.prisma.adminSession.findUnique({ where: { id: p.sid } });
+      if (!s || s.adminId !== a.id || s.endedAt) throw new UnauthorizedException('SESSION_ENDED');
+      if (Date.now() - +s.lastSeen > 60_000) this.prisma.adminSession.update({ where: { id: s.id }, data: { lastSeen: new Date() } }).catch(() => {});
+      const perms = permsFor(a.role, a.customRole);
+      const section = sectionOf(req.originalUrl || req.url, req.method);
+      if (section && !allowed(perms, section, req.method)) throw new ForbiddenException(section === 'accounts' ? 'Only a super admin can do this' : 'Your role does not allow this');
+      req.user = { kind: 'admin', id: a.id, role: a.role, officeIds: a.role === 'SUPER_ADMIN' || a.offices.length === 0 ? null : a.offices.map(o => o.id), perms, sid: s.id };
     } else {
       const e = await this.prisma.employee.findUnique({ where: { id: p.sub }, include: { credential: true } });
       if (!e || !e.active || !e.credential || e.credential.tokenVersion !== p.tv) throw new UnauthorizedException();

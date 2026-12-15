@@ -11,10 +11,14 @@ import { PrismaService } from '../common/prisma.service';
 @WebSocketGateway({ cors: { origin: true }, path: '/ws' })
 export class RealtimeGateway implements OnGatewayConnection {
   @WebSocketServer() server: Server;
-  constructor(private jwt: JwtService) {}
+  constructor(private jwt: JwtService, private prisma: PrismaService) {}
   async handleConnection(s: Socket) {
     try {
       const p: any = await this.jwt.verifyAsync(String(s.handshake.auth?.token || s.handshake.query?.token || ''));
+      if (p.kind === 'admin') {
+        const ses = p.sid && await this.prisma.adminSession.findUnique({ where: { id: p.sid } });
+        if (!ses || ses.endedAt || ses.adminId !== p.sub) return void s.disconnect();
+      }
       s.join(p.kind === 'admin' ? 'admins' : `emp:${p.sub}`);
     } catch { s.disconnect(); }
   }

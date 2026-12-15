@@ -64,25 +64,37 @@ model Admin {
   offices      Office[]      @relation("AdminOffices")
   auditLogs    AuditLog[]
   notifications Notification[]
+  customRoleId String?
+  customRole   CustomRole?   @relation(fields: [customRoleId], references: [id], onDelete: SetNull)
   sessions     AdminSession[]
   createdAt    DateTime      @default(now())
 }
 
-/// One admin login on one browser/device. The admin token carries the session id; revoking ends that token.
-model AdminSession {
-  id         String    @id @default(uuid())
-  adminId    String
-  admin      Admin     @relation(fields: [adminId], references: [id], onDelete: Cascade)
-  userAgent  String?
-  device     String?   // e.g. "Chrome on Windows"
-  ip         String?
-  createdAt  DateTime  @default(now())
-  lastSeen   DateTime  @default(now())
-  expiresAt  DateTime
-  revokedAt  DateTime?
-  revokedBy  String?
+/// Admin-made role: a name and the sections it can view or edit ("employees:view", "employees:edit", ...).
+model CustomRole {
+  id          String   @id @default(uuid())
+  name        String   @unique
+  description String?
+  permissions String[]
+  admins      Admin[]
+  createdAt   DateTime @default(now())
+}
 
-  @@index([adminId, revokedAt])
+/// One admin login on one browser/device. Ended by logout, by another admin, or by expiry.
+model AdminSession {
+  id        String    @id @default(uuid())
+  adminId   String
+  admin     Admin     @relation(fields: [adminId], references: [id], onDelete: Cascade)
+  ip        String?
+  userAgent String?
+  device    String?
+  createdAt DateTime  @default(now())
+  lastSeen  DateTime  @default(now())
+  expiresAt DateTime
+  endedAt   DateTime?
+  endReason String?
+
+  @@index([adminId, createdAt])
 }
 
 model Department {
