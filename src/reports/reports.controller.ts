@@ -23,6 +23,7 @@ export class ReportsController {
     const c = (f: (r: any) => boolean) => recs.filter(f).length;
     const present = c(r => !!r.checkIn);
     const onLeave = c(r => r.status === 'LEAVE');
+    const wfh = c(r => r.wfh || r.status === 'WFH'), wfhNotIn = c(r => r.status === 'WFH' && !r.checkIn);
 
     // last 7 days and last 6 months
     const weekFrom = new Date(+today - 6 * 864e5);
@@ -37,7 +38,7 @@ export class ReportsController {
     const recentEvents = await this.prisma.attendanceEvent.findMany({ where: { employee: scope }, orderBy: { at: 'desc' }, take: 20, include: { employee: { select: { name: true, employeeCode: true, photoUrl: true } } } });
     const exceptions = await this.prisma.attendanceEvent.findMany({ where: { employee: scope, verify: { in: ['OUTSIDE_RADIUS', 'FAILED', 'MANUAL'] }, at: { gte: weekFrom } }, orderBy: { at: 'desc' }, take: 10, include: { employee: { select: { name: true, employeeCode: true } } } });
     return {
-      cards: { total, present, absent: Math.max(0, total - present - onLeave), late: c(r => r.lateMinutes > 0), working: c(r => r.checkIn && !r.checkOut), onLeave },
+      cards: { total, present, absent: Math.max(0, total - present - onLeave - wfhNotIn), late: c(r => r.lateMinutes > 0), working: c(r => r.checkIn && !r.checkOut), onLeave, wfh, outNow: 0 },
       week, monthly, recentEvents, exceptions,
     };
   }
@@ -48,14 +49,15 @@ export class ReportsController {
       where: { date: rangeFor(q), status: q.status || undefined, officeId: q.officeId || undefined, employeeId: q.employeeId || undefined, employee: { ...employeeScope(u), departmentId: q.departmentId || undefined } },
       include: { employee: { include: { department: true } }, office: true }, orderBy: [{ date: 'asc' }, { employee: { name: 'asc' } }],
     });
-    const data = rows.map(r => [r.date.toISOString().slice(0, 10), r.employee.employeeCode, r.employee.name, r.employee.department?.name || '-', r.office?.name || '-', r.status, fmtT(r.checkIn), fmtT(r.checkOut), fmtH(r.workMinutes), r.lateMinutes ? `${r.lateMinutes}m` : '-']);
-    const head = ['Date', 'Employee ID', 'Name', 'Department', 'Office', 'Status', 'Check-in', 'Check-out', 'Worked', 'Late'];
+    const m = (n: number) => (n ? `${n}m` : '-');
+    const data = rows.map(r => [r.date.toISOString().slice(0, 10), r.employee.employeeCode, r.employee.name, r.employee.department?.name || '-', r.office?.name || '-', r.status + (r.wfh && r.status !== 'WFH' ? ' (WFH)' : '') + (r.shortHours ? ' (short)' : ''), fmtT(r.checkIn), fmtT(r.checkOut), fmtH(r.workMinutes), m(r.breakMinutes), m(r.extraBreakMinutes), r.exitCount ? `${r.exitCount} (${r.exitMinutes}m)` : '-', fmtH(r.overtimeMin), m(r.lateMinutes)]);
+    const head = ['Date', 'Employee ID', 'Name', 'Department', 'Office', 'Status', 'Check-in', 'Check-out', 'Worked', 'Break', 'Extra break', 'Exits', 'Overtime', 'Late'];
     const name = `attendance-${new Date().toISOString().slice(0, 10)}`;
     if (q.format === 'pdf') {
       res.setHeader('Content-Type', 'application/pdf'); res.setHeader('Content-Disposition', `attachment; filename="${name}.pdf"`);
       const doc = new PDFDocument({ size: 'A4', layout: 'landscape', margin: 30 }); doc.pipe(res);
       doc.fontSize(16).fillColor('#16845B').text('RarevoAtt Attendance Report').moveDown(0.5).fontSize(8).fillColor('#202923');
-      const w = [60, 60, 110, 80, 90, 60, 55, 55, 55, 40];
+      const w = [52, 50, 90, 62, 62, 66, 44, 44, 44, 36, 40, 50, 44, 34];
       const line = (cols: string[], bold = false) => { let x = 30; const y = doc.y; doc.font(bold ? 'Helvetica-Bold' : 'Helvetica'); cols.forEach((c, i) => { doc.text(String(c), x, y, { width: w[i] - 4, lineBreak: false }); x += w[i]; }); doc.moveDown(0.6); if (doc.y > 560) doc.addPage(); };
       line(head, true); data.forEach(r => line(r as string[])); doc.end();
       return;

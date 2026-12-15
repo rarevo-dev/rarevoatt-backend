@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../common/prisma.service';
+import { loadRules } from '../attendance/rules';
 
 const iso = (d: Date) => d.toISOString().slice(0, 10);
 const monthOf = (d: string) => +d.slice(5, 7); // 1..12
@@ -167,6 +168,26 @@ export class LeaveService {
     return now.getUTCFullYear() === year ? now.getUTCMonth() + 1 : now.getUTCFullYear() > year ? 12 : 1;
   }
 
+  /**
+   * Work-from-home days of a month (1..12): approved and waiting, against the monthly limit (null = no limit).
+   * Counts working days of WFH requests; excludeRequestId leaves one request out.
+   */
+  async wfhMonth(employeeId: string, year: number, month: number, excludeRequestId?: string) {
+    const from = new Date(Date.UTC(year, month - 1, 1)), to = new Date(Date.UTC(year, month, 0));
+    const [reqs, { rules }] = await Promise.all([
+      this.prisma.leaveRequest.findMany({ where: { employeeId, kind: 'WFH', status: { in: ['APPROVED', 'PENDING'] }, fromDate: { lte: to }, toDate: { gte: from }, id: excludeRequestId ? { not: excludeRequestId } : undefined } }),
+      loadRules(this.prisma, employeeId),
+    ]);
+    let approved = 0, pending = 0;
+    const key = `${year}-${String(month).padStart(2, '0')}`;
+    for (const r of reqs) {
+      const n = (await this.workingDays(employeeId, requestDates(r))).filter(d => d.startsWith(key)).length;
+      if (r.status === 'APPROVED') approved += n; else pending += n;
+    }
+    const limit = rules.wfhMonthlyLimit;
+    return { limit, used: approved, pending, left: limit == null ? null : Math.max(0, limit - approved - pending) };
+  }
+
   /** Short balance for lists (employee cards). */
   async brief(employeeId: string, year: number) {
     const [{ effective, override }, months] = await Promise.all([this.policyFor(employeeId), this.balance(employeeId, year)]);
@@ -190,7 +211,9 @@ export class LeaveService {
     const byReason: Record<string, number> = {};
     for (const r of approved) byReason[r.leaveType?.name || 'Leave'] = (byReason[r.leaveType?.name || 'Leave'] || 0) + r.paidDays;
     const monthly = r2(effective.monthly ?? effective.yearly / 12);
+    const wfhNow = await this.wfhMonth(employeeId, year, cur);
     return {
+      wfh: { ...wfhNow, month: cur, year: t.wfh },
       year, currentMonth: cur,
       policy: { ...effective, monthlyAccrual: monthly, custom: Object.keys(override).length > 0, override, global },
       yearly: effective.yearly, entitled: t.entitled, accruedSoFar: t.accruedSoFar, used: t.used, lapsed: t.lapsed,

@@ -1,10 +1,12 @@
-import { Body, Controller, Delete, Get, NotFoundException, Param, Patch, Post, Query } from '@nestjs/common';
+import { Body, Controller, Delete, Get, NotFoundException, Param, Patch, Put, Post, Query } from '@nestjs/common';
 import * as bcrypt from 'bcryptjs';
 import { randomInt } from 'crypto';
 import { PrismaService } from '../common/prisma.service';
 import { Kind, Principal, User, employeeScope } from '../common/auth.guard';
 import { audit } from '../common/audit';
 import { LeaveService } from '../leave/leave.service';
+import { cleanRules, loadRules } from '../attendance/rules';
+import { Prisma } from '@prisma/client';
 import { DevicesService } from '../devices/devices.service';
 
 function tempPassword() {
@@ -32,6 +34,24 @@ export class EmployeesController {
   }
 
   /** Employee dashboard: attendance counts for a month or whole year, with leave and loss of pay from the leave engine. */
+  /** Attendance rules of one employee: shift / company values, their own overrides, and the result. */
+  @Get(':id/rules')
+  async rules(@User() u: Principal, @Param('id') id: string) {
+    await this.get(u, id);
+    const { rules, base, override } = await loadRules(this.prisma, id);
+    return { base, override, effective: rules };
+  }
+
+  /** Sets this employee's own rules. Keys left out use the shift / company value; an empty body resets them. */
+  @Put(':id/rules')
+  async saveRules(@User() u: Principal, @Param('id') id: string, @Body() b: any) {
+    await this.get(u, id);
+    const o = cleanRules(b);
+    await this.prisma.employee.update({ where: { id }, data: { attendanceRules: Object.keys(o).length ? (o as any) : Prisma.DbNull } });
+    await audit(this.prisma, u, 'employee.rules', id, o);
+    return this.rules(u, id);
+  }
+
   @Get(':id/summary')
   async summary(@User() u: Principal, @Param('id') id: string, @Query('year') y?: string, @Query('month') m?: string) {
     const e = await this.get(u, id);
@@ -43,9 +63,11 @@ export class EmployeesController {
       this.prisma.leaveRequest.count({ where: { employeeId: id, status: 'PENDING', fromDate: { lt: to }, toDate: { gte: from } } }),
     ]);
     const c: Record<string, number> = { PRESENT: 0, LATE: 0, ABSENT: 0, HALF_DAY: 0, LEAVE: 0, HOLIDAY: 0, WORKING: 0, WFH: 0 };
-    let work = 0, late = 0, ot = 0, extra = 0, visit = 0, absentLop = 0, absentLeave = 0;
+    let work = 0, late = 0, ot = 0, extra = 0, visit = 0, absentLop = 0, absentLeave = 0, brk = 0, extraBreak = 0, exits = 0, exitMin = 0, wfh = 0, short = 0;
     for (const r of records) {
       c[r.status]++; work += r.workMinutes; late += r.lateMinutes; ot += r.overtimeMin; extra += r.extraMinutes; visit += r.visitMinutes;
+      brk += r.breakMinutes; extraBreak += r.extraBreakMinutes; exits += r.exitCount; exitMin += r.exitMinutes;
+      if (r.wfh || r.status === 'WFH') wfh++; if (r.shortHours) short++;
       if (r.status === 'ABSENT') r.leaveDeduct === 'LEAVE' ? absentLeave++ : absentLop++;
     }
     const pick = (t: any) => month ? t.months[month - 1] : null;
@@ -53,8 +75,10 @@ export class EmployeesController {
     const leaveLop = leave.types.reduce((a: number, t: any) => a + (month ? pick(t).lop : t.lop), 0);
     return {
       employee: e, year, month,
-      counts: { present: c.PRESENT + c.LATE, late: c.LATE, absent: c.ABSENT, halfDay: c.HALF_DAY, leave: c.LEAVE, holiday: c.HOLIDAY, open: c.WORKING, wfh: c.WFH },
-      minutes: { work, late, overtime: ot, extra, visit },
+      counts: { present: c.PRESENT + c.LATE, late: c.LATE, absent: c.ABSENT, halfDay: c.HALF_DAY, leave: c.LEAVE, holiday: c.HOLIDAY, open: c.WORKING, wfh, shortHours: short },
+      minutes: { work, late, overtime: ot, extra, visit, break: brk, extraBreak, exits: exitMin },
+      exits,
+      wfh: leave.wfh,
       lop: { total: leaveLop + absentLop, fromLeave: leaveLop, fromAbsent: absentLop },
       leave: {
         used: leaveUsed, pending, absentUsedLeave: absentLeave,

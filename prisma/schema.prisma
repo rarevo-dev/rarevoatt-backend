@@ -131,6 +131,9 @@ model Employee {
   /// Per-employee leave policy override; a missing key uses the global policy (Setting "leavePolicy").
   /// { yearly?: number, monthly?: number | null, monthlyLimit?: number | null, carryForward?: boolean }
   leavePolicy   Json?
+  /// Per-employee attendance rules; a missing key uses the shift / company value (see attendance/rules.ts).
+  /// { breakMinutes?, breakPaid?, maxExitMinutes?, maxExitsPerDay?, wfhMonthlyLimit? }
+  attendanceRules Json?
   joinedAt      DateTime             @default(now())
   createdAt     DateTime             @default(now())
 }
@@ -190,7 +193,10 @@ model Shift {
   halfDayMinutes     Int        @default(240)
   overtimeAfterMin   Int        @default(540)
   weeklyOffDays      Int[]      @default([0]) // 0=Sun..6=Sat
-  exitDelayMinutes   Int        @default(15) // geofence exit grace before check-out prompt
+  exitDelayMinutes   Int        @default(15) // exits from the office area shorter than this are ignored (not a break, not counted)
+  breakPaid          Boolean    @default(true) // break within breakMinutes counts as working time; only extra break is cut
+  maxExitMinutes     Int?       @default(30) // one exit longer than this alerts the admin and the employee (null = no alert)
+  maxExitsPerDay     Int?       // more exits than this in a day alerts the admin (null = no limit)
   checkoutSelfie     Boolean    @default(false)
   allowManual        Boolean    @default(true)
   verifyMethod       String     @default("EITHER") // SELFIE | BIOMETRIC | EITHER
@@ -215,6 +221,12 @@ model AttendanceRecord {
   visitMinutes  Int               @default(0) // approved client visits away from the office (counted as work)
   extraMinutes  Int               @default(0) // came back after the shift ended
   leaveDeduct   String?           // absent day: LEAVE (one leave used) | LOP (loss of pay)
+  exitCount     Int               @default(0) // times the employee left the office area during the shift
+  exitMinutes   Int               @default(0) // minutes spent outside the office area during the shift
+  extraBreakMinutes Int           @default(0) // break beyond the allowed break
+  shortHours    Boolean           @default(false) // worked less than the full-day minutes (but not a half day)
+  wfh           Boolean           @default(false) // worked from home (approved request), checked in from home
+  longExitAlertAt DateTime?       // last "out too long" alert for this day
   verifyStatus  VerifyStatus?
   events        AttendanceEvent[]
 

@@ -1,0 +1,44 @@
+// Run: npx ts-node test/day.spec.ts
+import * as assert from 'assert';
+import { computeDay, resolveRules, cleanRules, DayRules } from '../src/attendance/rules';
+
+const t = (hm: string) => new Date(`2026-12-16T${hm}:00+05:30`);
+const R: DayRules = { breakMinutes: 60, breakPaid: true, maxExitMinutes: 30, maxExitsPerDay: null, exitGraceMinutes: 5, minWorkMinutes: 480, halfDayMinutes: 240, overtimeAfterMin: 540 };
+const exit = (out: string, back?: string, method = 'auto') => [{ type: 'BREAK_START', at: t(out), source: 'geofence', method }, ...(back ? [{ type: 'BREAK_END', at: t(back), source: 'geofence', method: 'auto' }] : [])];
+
+// 9:30-18:30, three exits: 20 + 45 + 3 (ignored, under the 5 min grace) min, and a 15 min manual break.
+const ev = [...exit('11:00', '11:20'), ...exit('13:00', '13:45'), ...exit('16:00', '16:03'), { type: 'BREAK_START', at: t('17:00'), source: 'app' }, { type: 'BREAK_END', at: t('17:15'), source: 'app' }];
+let d = computeDay(ev, t('09:30'), t('18:30'), [], R);
+assert.equal(d.exitCount, 2); assert.equal(d.exitMinutes, 65);
+assert.equal(d.breakMinutes, 80);                     // 20 + 45 + 15
+assert.equal(d.extraBreakMinutes, 20); assert.equal(d.breakLeft, 0);
+assert.equal(d.workMinutes, 540 - 20);                // paid break: only the extra 20 min is cut
+assert.equal(d.shortHours, false); assert.equal(d.halfDay, false);
+
+// Unpaid break: all 80 min cut -> 460 < 480 = short hours.
+d = computeDay(ev, t('09:30'), t('18:30'), [], { ...R, breakPaid: false });
+assert.equal(d.workMinutes, 460); assert.equal(d.shortHours, true);
+
+// A client visit covering an exit is work, not break.
+d = computeDay(exit('13:00', '13:45'), t('09:30'), t('18:30'), [{ fromAt: t('13:00'), toAt: t('14:00') }], R);
+assert.equal(d.breakMinutes, 0); assert.equal(d.visitMinutes, 45); assert.equal(d.exits[0].visit, true); assert.equal(d.workMinutes, 540);
+
+// Open day, out right now (left 12:00, now 12:40): counts as an exit in progress.
+d = computeDay(exit('12:00'), t('09:30'), t('12:40'), [], R);
+assert.equal(d.outNow, true); assert.equal(d.exitCount, 1); assert.equal(d.exits[0].back, null); assert.equal(d.exits[0].minutes, 40);
+assert.equal(d.breakLeft, 20); assert.equal(d.workMinutes, 190);
+
+// Half day; extra hours after check-out count as overtime.
+d = computeDay([{ type: 'EXTRA_IN', at: t('19:00') }, { type: 'EXTRA_OUT', at: t('20:00') }], t('09:30'), t('12:30'), [], R);
+assert.equal(d.halfDay, true); assert.equal(d.overtimeMin, 60);
+
+// Rules: shift -> company -> employee override.
+const shift = { breakMinutes: 45, breakPaid: false, maxExitMinutes: 20, maxExitsPerDay: 3, exitDelayMinutes: 10, minWorkMinutes: 480, halfDayMinutes: 240, overtimeAfterMin: 540 };
+let r = resolveRules(shift, { wfhMonthlyLimit: 4 }, { breakMinutes: 90, maxExitsPerDay: null });
+assert.equal(r.rules.breakMinutes, 90); assert.equal(r.rules.breakPaid, false); assert.equal(r.rules.maxExitsPerDay, null);
+assert.equal(r.rules.wfhMonthlyLimit, 4); assert.equal(r.rules.wfhRequiresCheckIn, true); assert.equal(r.rules.exitGraceMinutes, 10);
+r = resolveRules(null, { wfhRequiresCheckIn: false }, null);
+assert.equal(r.rules.breakMinutes, 60); assert.equal(r.rules.breakPaid, true); assert.equal(r.rules.wfhMonthlyLimit, null); assert.equal(r.rules.wfhRequiresCheckIn, false);
+assert.deepEqual(cleanRules({ breakMinutes: '30', breakPaid: 'x', maxExitMinutes: '', wfhMonthlyLimit: 3, junk: 1 }), { breakMinutes: 30, maxExitMinutes: null, wfhMonthlyLimit: 3 });
+
+console.log('day calculations: all checks passed');

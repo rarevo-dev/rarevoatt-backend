@@ -6,6 +6,7 @@ import { EventType } from '@prisma/client';
 import { PrismaService } from '../common/prisma.service';
 import { Kind, Principal, User, employeeScope } from '../common/auth.guard';
 import { AttendanceService, PresenceStage, UPLOAD_DIR, deviceTime } from './attendance.service';
+import { loadRules } from './rules';
 import { WebAuthnService } from '../web/web.controller';
 import { dateOnly, localParts } from '../common/time';
 import { audit } from '../common/audit';
@@ -78,8 +79,9 @@ export class MyAttendanceController {
       this.prisma.attendanceRecord.findUnique({ where: { employeeId_date: { employeeId: u.id, date } }, include: { events: { orderBy: { at: 'asc' } } } }),
       this.prisma.presence.findUnique({ where: { employeeId_date: { employeeId: u.id, date } } }),
     ]);
-    // Geofence config for the device's native geofencing
-    return { record, presence, serverTime: new Date(), office: e.office && { id: e.office.id, name: e.office.name, timezone: tz, ...(zoneForApp(e.office.geofence) || {}) }, shift: e.shift };
+    const [day, wfhReq, { rules }] = await Promise.all([record ? this.svc.dayNumbers(record) : null, this.svc.wfhOn(u.id, date), loadRules(this.prisma, u.id)]);
+    // Geofence config for the device's native geofencing. wfhToday: check in / out from home today.
+    return { record, presence, day, rules, wfhToday: !!wfhReq && rules.wfhRequiresCheckIn, serverTime: new Date(), office: e.office && { id: e.office.id, name: e.office.name, timezone: tz, ...(zoneForApp(e.office.geofence) || {}) }, shift: e.shift };
   }
 
   @Get('calendar')
@@ -116,13 +118,17 @@ export class AttendanceController {
       where: { active: true, ...employeeScope(u) },
       include: {
         office: { select: { name: true } }, department: { select: { id: true, name: true } },
-        shift: { select: { startTime: true, endTime: true, minWorkMinutes: true, weeklyOffDays: true, verifyMethod: true } },
+        shift: { select: { startTime: true, endTime: true, minWorkMinutes: true, weeklyOffDays: true, verifyMethod: true, breakMinutes: true } },
         records: { where: { date: today }, include: { events: { orderBy: { at: 'asc' }, select: { id: true, type: true, at: true, verify: true, distanceM: true, method: true, source: true, arrivedAt: true, offline: true, receivedAt: true, photo: { select: { id: true, deleted: true } } } } } },
         presences: { where: { date: today }, select: { stage: true, method: true, arrivedAt: true, stageAt: true, leftAt: true, distanceM: true, offline: true } },
       },
       orderBy: { name: 'asc' },
     });
-    return emps.map(e => ({ id: e.id, name: e.name, employeeCode: e.employeeCode, photoUrl: e.photoUrl, designation: e.designation, office: e.office?.name, department: e.department, shift: e.shift, record: e.records[0] || null, presence: e.presences[0] || null }));
+    return Promise.all(emps.map(async e => {
+      const record = e.records[0] || null;
+      const day = record?.checkIn ? await this.svc.dayNumbers({ ...record, employeeId: e.id, events: record.events.map(x => ({ type: x.type, at: x.at, source: x.source, method: x.method })) }) : null;
+      return { id: e.id, name: e.name, employeeCode: e.employeeCode, photoUrl: e.photoUrl, designation: e.designation, office: e.office?.name, department: e.department, shift: e.shift, record, presence: e.presences[0] || null, day };
+    }));
   }
 
   /** 7 days of records for every employee in scope, for the weekly tracking grid. */

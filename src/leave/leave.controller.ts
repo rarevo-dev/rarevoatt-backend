@@ -145,6 +145,18 @@ export class LeaveController {
     if (kind === 'LEAVE') ({ days, paid, lop } = await this.leave.split(u.id, all));
     else days = await this.leave.workingDays(u.id, all);
     if (!days.length) throw new BadRequestException('The chosen days are holidays or weekly offs');
+    if (kind === 'WFH') {
+      // Monthly work-from-home limit (approved + waiting days), per month of the chosen days.
+      const byMonth = new Map<string, number>();
+      for (const d of days) byMonth.set(d.slice(0, 7), (byMonth.get(d.slice(0, 7)) || 0) + 1);
+      for (const [ym, n] of byMonth) {
+        const w = await this.leave.wfhMonth(u.id, +ym.slice(0, 4), +ym.slice(5, 7));
+        if (w.limit != null && w.used + w.pending + n > w.limit) {
+          const mon = new Date(ym + '-01T00:00:00Z').toLocaleString('en-IN', { month: 'long', timeZone: 'UTC' });
+          throw new BadRequestException(`You can work from home ${w.limit} day(s) in ${mon}. ${w.left ? `${w.left} left.` : 'None left.'}${w.pending ? ` (${w.pending} waiting for approval)` : ''}`);
+        }
+      }
+    }
     const overlap = await this.prisma.leaveRequest.findFirst({ where: { employeeId: u.id, status: { in: ['PENDING', 'APPROVED'] }, OR: [{ dates: { hasSome: days.map(dateOnly) } }, { dates: { isEmpty: true }, fromDate: { lte: dateOnly(days[days.length - 1]) }, toDate: { gte: dateOnly(days[0]) } }] } });
     if (overlap) throw new BadRequestException(`You already have a ${kindLabel(overlap.kind)} request on one of these days`);
     if (lop.length && !b.acceptLop && b.dates) throw new BadRequestException(`${lop.length} of these days would be loss of pay. Confirm to send.`);
