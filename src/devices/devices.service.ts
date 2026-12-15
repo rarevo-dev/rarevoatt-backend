@@ -50,6 +50,20 @@ export class DevicesService {
     return this.prisma.deviceRegistration.findFirst({ where: { employeeId, active: true, deviceId: { not: exceptDeviceId } }, orderBy: { lastSeen: 'desc' } });
   }
 
+  /**
+   * After a logout (by the employee or an admin), logging in again needs an admin's approval for that device.
+   * The very first login of an ID is free, and so is a device that is still logged in. Setting: loginApprovalAfterLogout.
+   * Returns the approved request to use, null if no approval is needed, or false if one is needed and missing.
+   */
+  async approvalFor(employeeId: string, deviceId: string) {
+    const s = await this.prisma.setting.findUnique({ where: { key: 'loginApprovalAfterLogout' } });
+    if (s?.value === false) return null;
+    const devs = await this.prisma.deviceRegistration.findMany({ where: { employeeId }, select: { deviceId: true, active: true } });
+    if (!devs.length || devs.some(d => d.deviceId === deviceId && d.active)) return null;
+    const ok = await this.prisma.deviceRequest.findFirst({ where: { employeeId, deviceId, status: 'APPROVED', usedAt: null }, orderBy: { decidedAt: 'desc' } });
+    return ok || false;
+  }
+
   /** Marks the device logged in (creates it on first login) and records the login with its location. */
   async login(employeeId: string, d: DeviceInfo) {
     const existing = await this.prisma.deviceRegistration.findUnique({ where: { employeeId_deviceId: { employeeId, deviceId: d.deviceId } } });
@@ -59,8 +73,8 @@ export class DevicesService {
       ? await this.prisma.deviceRegistration.update({ where: { id: existing.id }, data: { ...info, ...loc, active: true, loggedOutAt: null, lastSeen: new Date() } })
       : await this.prisma.deviceRegistration.create({ data: { employeeId, deviceId: d.deviceId, ...info, ...loc, firstLat: d.latitude, firstLng: d.longitude } });
     await this.event(employeeId, existing ? 'LOGIN' : 'NEW_DEVICE', d);
-    // A pending request from this device is done once it can log in.
-    await this.prisma.deviceRequest.updateMany({ where: { employeeId, deviceId: d.deviceId, status: 'PENDING' }, data: { status: 'APPROVED', decidedAt: new Date(), adminNote: 'Logged in' } });
+    // An approval is used up by this login: the next login after a logout needs a new one.
+    await this.prisma.deviceRequest.updateMany({ where: { employeeId, deviceId: d.deviceId, status: 'APPROVED', usedAt: null }, data: { usedAt: new Date() } });
     return { device: dev, isNew: !existing };
   }
 
@@ -83,13 +97,15 @@ export class DevicesService {
 
   /** Employee is blocked on a new device and asks an admin to log out the other one. */
   async request(employee: { id: string; name: string; employeeCode: string }, d: DeviceInfo, note?: string) {
+    const kind = (await this.activeOther(employee.id, d.deviceId)) ? 'DEVICE' : 'RELOGIN';
     const pending = await this.prisma.deviceRequest.findFirst({ where: { employeeId: employee.id, deviceId: d.deviceId, status: 'PENDING' } });
-    const data = { platform: d.platform, model: describe(d), note: note?.slice(0, 500), latitude: d.latitude, longitude: d.longitude };
+    const data = { kind, platform: d.platform, model: describe(d), note: note?.slice(0, 500), latitude: d.latitude, longitude: d.longitude };
     const r = pending
       ? await this.prisma.deviceRequest.update({ where: { id: pending.id }, data })
       : await this.prisma.deviceRequest.create({ data: { employeeId: employee.id, deviceId: d.deviceId, ...data } });
     await this.event(employee.id, 'LOGOUT_REQUEST', d, { note: note?.slice(0, 500) });
-    await this.notify.toAdmins('device_request', 'Device change request', `${employee.name} (${employee.employeeCode}) wants to log in on ${describe(d)}${note ? `: "${note.slice(0, 120)}"` : ''}. Approve to log out their other device.`, { requestId: r.id });
+    await this.notify.toAdmins('device_request', kind === 'DEVICE' ? 'Device change request' : 'Login request',
+      `${employee.name} (${employee.employeeCode}) wants to log in on ${describe(d)}${note ? `: "${note.slice(0, 120)}"` : ''}. ${kind === 'DEVICE' ? 'Approve to log out their other device and allow this one.' : 'Approve to allow this login.'}`, { requestId: r.id });
     return r;
   }
 }

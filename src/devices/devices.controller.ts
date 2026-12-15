@@ -37,7 +37,7 @@ export class DevicesController {
     const n = await this.devices.logoutAll(id, 'ADMIN_LOGOUT', { note: b?.note?.slice(0, 500), byAdminId: u.id });
     await this.prisma.deviceRequest.updateMany({ where: { employeeId: id, status: 'PENDING' }, data: { status: 'APPROVED', decidedBy: u.id, decidedAt: new Date(), adminNote: b?.note?.slice(0, 500) } });
     await audit(this.prisma, u, 'device.logout', id, { note: b?.note });
-    await this.notify.toEmployee(id, 'device_logout', 'You were logged out by your admin', b?.note ? `Note: ${b.note}` : 'You can now log in on your new device.');
+    await this.notify.toEmployee(id, 'device_logout', 'You were logged out by your admin', `${b?.note ? `Note: ${b.note}. ` : ''}To log in again, send a login request from the app.`);
     return { ok: true, loggedOut: n, employee: e.employeeCode };
   }
 
@@ -72,7 +72,7 @@ export class DevicesController {
     const r = await this.prisma.deviceRequest.findUnique({ where: { id: rid } });
     if (!r) throw new NotFoundException();
     await this.employee(u, r.employeeId);
-    if (b.status === 'APPROVED') await this.devices.logoutAll(r.employeeId, 'ADMIN_LOGOUT', { note: b.note || 'Device change request approved', byAdminId: u.id });
+    if (b.status === 'APPROVED' && r.kind === 'DEVICE') await this.devices.logoutAll(r.employeeId, 'ADMIN_LOGOUT', { note: b.note || 'Device change request approved', byAdminId: u.id });
     const upd = await this.prisma.deviceRequest.update({ where: { id: rid }, data: { status: b.status, adminNote: b.note?.slice(0, 500), decidedBy: u.id, decidedAt: new Date() } });
     await audit(this.prisma, u, 'device.request_' + b.status.toLowerCase(), r.employeeId, { requestId: rid, note: b.note });
     return upd;

@@ -7,6 +7,8 @@ import { AttendanceStatus, EventType, VerifyStatus } from '@prisma/client';
 import { PrismaService } from '../common/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { dateOnly, haversineM, hm, localParts, zonedTime } from '../common/time';
+import { inZone, outsideBy } from '../common/zone';
+import { LeaveService } from '../leave/leave.service';
 
 export const UPLOAD_DIR = process.env.UPLOAD_DIR || path.resolve('uploads');
 
@@ -19,6 +21,7 @@ export interface PunchInput {
 }
 
 export type PresenceStage = 'ARRIVED' | 'VERIFYING' | 'CANCELLED' | 'LEFT';
+export interface ZoneInput { at: Date; latitude?: number; longitude?: number; inside?: boolean; offline?: boolean; clientId?: string }
 export interface PresenceInput { stage: PresenceStage; at: Date; latitude?: number; longitude?: number; method?: 'selfie' | 'biometric'; offline?: boolean }
 
 /** Max age of an offline punch/arrival the server still accepts. */
@@ -39,7 +42,7 @@ export function deviceTime(captured: Date, deviceNow?: Date, serverNow = new Dat
 
 @Injectable()
 export class AttendanceService {
-  constructor(private prisma: PrismaService, private notify: NotificationsService) {}
+  constructor(private prisma: PrismaService, private notify: NotificationsService, private leave: LeaveService) {}
 
   private async employee(id: string) {
     const e = await this.prisma.employee.findUnique({ where: { id }, include: { office: { include: { geofence: true } }, shift: true } });
@@ -96,8 +99,9 @@ export class AttendanceService {
     if (inp.source !== 'manual') {
       if (inp.latitude == null || inp.longitude == null) throw new BadRequestException('Location is required');
       distanceM = haversineM(inp.latitude, inp.longitude, e.office.geofence.latitude, e.office.geofence.longitude);
-      verify = distanceM <= e.office.geofence.radiusM ? VerifyStatus.VERIFIED : VerifyStatus.OUTSIDE_RADIUS;
-      if (auto) verify = distanceM <= e.office.geofence.radiusM + 1000 ? VerifyStatus.VERIFIED : VerifyStatus.OUTSIDE_RADIUS;
+      const out = outsideBy(e.office.geofence, inp.latitude, inp.longitude);
+      verify = out <= 0 ? VerifyStatus.VERIFIED : VerifyStatus.OUTSIDE_RADIUS;
+      if (auto) verify = out <= 1000 ? VerifyStatus.VERIFIED : VerifyStatus.OUTSIDE_RADIUS;
       // Verification: selfie, phone fingerprint/face, or either (per shift)
       const vm = shift?.verifyMethod || 'EITHER';
       const needsVerify = !auto && (inp.type === 'CHECK_IN' || (inp.type === 'CHECK_OUT' && shift?.checkoutSelfie));
@@ -109,8 +113,8 @@ export class AttendanceService {
         inp.method = method as any;
       }
       if (verify === VerifyStatus.OUTSIDE_RADIUS && !auto) {
-        await this.notify.toAdmins('verification_failed', 'Attendance verification failed', `${e.name} (${e.employeeCode}) tried to ${inp.type === 'CHECK_IN' ? 'check in' : 'check out'} ${Math.round(distanceM)} m from ${e.office.name}.`);
-        throw new BadRequestException(`You are ${Math.round(distanceM)} m from the office. You must be within ${e.office.geofence.radiusM} m.`);
+        await this.notify.toAdmins('verification_failed', 'Attendance verification failed', `${e.name} (${e.employeeCode}) tried to ${inp.type === 'CHECK_IN' ? 'check in' : 'check out'} ${Math.round(outsideBy(e.office.geofence, inp.latitude, inp.longitude))} m outside ${e.office.name}.`);
+        throw new BadRequestException(`You are ${Math.round(outsideBy(e.office.geofence, inp.latitude, inp.longitude))} m outside the office area. Move inside ${e.office.name} to continue.`);
       }
     }
 
@@ -144,7 +148,7 @@ export class AttendanceService {
     }
     if (inp.type === 'CHECK_OUT') record = await this.finalize(record.id, punchAt);
 
-    const label = { CHECK_IN: 'checked in', CHECK_OUT: auto ? 'was checked out automatically (left the office)' : 'checked out', BREAK_START: 'started a break', BREAK_END: 'ended a break' }[inp.type];
+    const label = { CHECK_IN: 'checked in', CHECK_OUT: auto ? 'was checked out automatically (left the office)' : 'checked out', BREAK_START: 'started a break', BREAK_END: 'ended a break', EXTRA_IN: 'started extra hours', EXTRA_OUT: 'ended extra hours' }[inp.type];
     const time = new Intl.DateTimeFormat('en-IN', { timeZone: tz, hour: '2-digit', minute: '2-digit' }).format(now);
     this.notify.emitAdmins('attendance', { employeeId, employeeCode: e.employeeCode, name: e.name, type: inp.type, at: now, record });
     if (inp.type === 'CHECK_IN' || inp.type === 'CHECK_OUT') {
@@ -214,22 +218,146 @@ export class AttendanceService {
     return { presence, changed: true };
   }
 
-  /** Recompute working/break minutes and final status from the day's events. */
+  /**
+   * Recompute working/break minutes and final status from the day's events.
+   * Breaks (manual, or automatic when leaving the office area during the shift) are not work, except the part
+   * covered by an approved client visit. Time back in the office after check-out (EXTRA_IN..EXTRA_OUT) is extra hours.
+   */
   async finalize(recordId: string, checkOut: Date) {
     const r = await this.prisma.attendanceRecord.findUniqueOrThrow({ where: { id: recordId }, include: { events: { orderBy: { at: 'asc' } }, employee: { include: { shift: true } } } });
-    let breakMs = 0, bStart: Date | null = null;
+    const breaks: [number, number][] = [];
+    let bStart: Date | null = null, xStart: Date | null = null, extraMs = 0;
     for (const ev of r.events) {
-      if (ev.type === 'BREAK_START') bStart = ev.at;
-      if (ev.type === 'BREAK_END' && bStart) { breakMs += +ev.at - +bStart; bStart = null; }
+      if (ev.type === 'BREAK_START' && !bStart) bStart = ev.at;
+      if (ev.type === 'BREAK_END' && bStart) { breaks.push([+bStart, Math.min(+ev.at, +checkOut)]); bStart = null; }
+      if (ev.type === 'EXTRA_IN' && !xStart) xStart = ev.at;
+      if (ev.type === 'EXTRA_OUT' && xStart) { extraMs += +ev.at - +xStart; xStart = null; }
     }
-    if (bStart) breakMs += +checkOut - +bStart;
+    if (bStart) breaks.push([+bStart, +checkOut]);
+    const visits = await this.prisma.clientVisit.findMany({ where: { employeeId: r.employeeId, date: r.date, status: 'APPROVED' } });
+    let breakMs = 0, visitMs = 0;
+    for (const [a, b] of breaks) {
+      if (b <= a) continue;
+      breakMs += b - a;
+      for (const v of visits) visitMs += Math.max(0, Math.min(b, +v.toAt) - Math.max(a, +v.fromAt));
+    }
+    visitMs = Math.min(visitMs, breakMs);
     const s = r.employee.shift;
-    const breakMinutes = Math.round(breakMs / 60000);
+    const breakMinutes = Math.round((breakMs - visitMs) / 60000);
+    const visitMinutes = Math.round(visitMs / 60000);
+    const extraMinutes = Math.round(extraMs / 60000);
     const workMinutes = Math.max(0, Math.round((+checkOut - +r.checkIn!) / 60000) - breakMinutes);
     let status: AttendanceStatus = r.lateMinutes > 0 ? 'LATE' : 'PRESENT';
     if (workMinutes < (s?.halfDayMinutes ?? 240)) status = 'HALF_DAY';
-    const overtimeMin = Math.max(0, workMinutes - (s?.overtimeAfterMin ?? 540));
-    return this.prisma.attendanceRecord.update({ where: { id: recordId }, data: { checkOut, workMinutes, breakMinutes, overtimeMin, status } });
+    const overtimeMin = Math.max(0, workMinutes - (s?.overtimeAfterMin ?? 540)) + extraMinutes;
+    return this.prisma.attendanceRecord.update({ where: { id: recordId }, data: { checkOut, workMinutes, breakMinutes, visitMinutes, extraMinutes, overtimeMin, status } });
+  }
+
+  /** A pending or approved client visit covering this moment. */
+  private activeVisit(employeeId: string, at: Date) {
+    return this.prisma.clientVisit.findFirst({ where: { employeeId, status: { in: ['PENDING', 'APPROVED'] }, fromAt: { lte: at }, toAt: { gte: at } } });
+  }
+
+  /**
+   * The phone reports where it is after check-in (on entering/leaving the office area, and every few minutes while
+   * the web app is open). The server decides, from the exact office area:
+   *  - left during the shift -> automatic break (or client visit time, if a visit covers it)
+   *  - back during the shift -> automatic break ends
+   *  - left after the shift -> automatic check-out
+   *  - back after check-out and after the shift -> extra hours start; leaving again ends them
+   * Before check-in it is the same as presence (arrived / left).
+   */
+  async zone(employeeId: string, inp: ZoneInput) {
+    const e = await this.employee(employeeId);
+    const geo = e.office?.geofence;
+    if (!e.office || !geo) throw new BadRequestException('No office location assigned. Contact your admin.');
+    const age = Date.now() - +inp.at;
+    if (isNaN(age)) throw new BadRequestException('Invalid time');
+    if (age > OFFLINE_MAX_MS) throw new BadRequestException('Too old to sync');
+    if (age < -2 * 60e3) throw new BadRequestException('Time is in the future. Check the phone date and time.');
+    if (age < 0) inp.at = new Date();
+    if (inp.clientId && await this.prisma.attendanceEvent.findUnique({ where: { clientId: inp.clientId } })) return { action: 'duplicate' };
+    const tz = e.office.timezone, local = localParts(inp.at, tz), date = dateOnly(local.date);
+    // The server checks the area itself. GPS drifts at the edge: inside = within 15 m, left = more than 30 m out.
+    const hasLoc = inp.latitude != null && inp.longitude != null;
+    const out = hasLoc ? outsideBy(geo, inp.latitude!, inp.longitude!) : null;
+    const insideNow = out != null ? out <= 15 : inp.inside === true;
+    const leaving = out != null ? out > 30 : inp.inside === false;
+    const rec = await this.prisma.attendanceRecord.findUnique({ where: { employeeId_date: { employeeId, date } }, include: { events: { orderBy: { at: 'asc' } } } });
+    if (!rec?.checkIn) {
+      if (insideNow || leaving) await this.presence(employeeId, { stage: insideNow ? 'ARRIVED' : 'LEFT', at: inp.at, latitude: inp.latitude, longitude: inp.longitude, offline: inp.offline });
+      return { action: 'presence' };
+    }
+    await this.prisma.presence.updateMany({ where: { employeeId, date }, data: { zoneAt: inp.at, unknownAlertAt: null, ...(insideNow || leaving ? { zoneInside: insideNow } : {}) } });
+    const sh = e.shift, start = sh ? hm(sh.startTime) : 9 * 60 + 30, end = sh ? hm(sh.endTime) : 18 * 60 + 30;
+    const afterEnd = end > start ? local.minutes >= end : local.minutes >= end && local.minutes < start;
+    const evs = rec.events;
+    const lastBreak = [...evs].reverse().find(x => x.type === 'BREAK_START' || x.type === 'BREAK_END');
+    const onBreak = lastBreak?.type === 'BREAK_START';
+    const lastExtra = [...evs].reverse().find(x => x.type === 'EXTRA_IN' || x.type === 'EXTRA_OUT');
+    const inExtra = lastExtra?.type === 'EXTRA_IN';
+    const time = new Intl.DateTimeFormat('en-IN', { timeZone: tz, hour: '2-digit', minute: '2-digit' }).format(inp.at);
+    const loc = { latitude: inp.latitude, longitude: inp.longitude, distanceM: hasLoc ? haversineM(inp.latitude!, inp.longitude!, geo.latitude, geo.longitude) : null };
+    const add = (type: EventType, method: string) => this.prisma.attendanceEvent.create({ data: { recordId: rec.id, employeeId, type, at: inp.at, ...loc, verify: VerifyStatus.VERIFIED, source: 'geofence', method, clientId: inp.clientId, offline: !!inp.offline } });
+    const emit = (type: string) => this.notify.emitAdmins('attendance', { employeeId, employeeCode: e.employeeCode, name: e.name, type, at: inp.at });
+    let action = 'none';
+
+    if (!rec.checkOut) {
+      if (leaving && afterEnd) {
+        await this.punch(employeeId, { type: 'CHECK_OUT', source: 'geofence', latitude: inp.latitude, longitude: inp.longitude, at: inp.offline ? inp.at : undefined, offline: inp.offline, clientId: inp.clientId });
+        action = 'checked_out';
+      } else if (leaving && !onBreak) {
+        const visit = await this.activeVisit(employeeId, inp.at);
+        await add('BREAK_START', visit ? 'visit' : 'auto');
+        action = 'break_start';
+        await this.notify.toAdmins('zone_left', visit ? `${e.name} left for a client visit` : `${e.name} left the office during the shift`,
+          visit ? `${e.employeeCode} left at ${time} for ${visit.client}${visit.status === 'PENDING' ? ' (visit not approved yet)' : ''}.` : `${e.employeeCode} left the office area at ${time}. Counted as a break until they come back.`);
+        await this.notify.toEmployee(employeeId, 'auto_break', visit ? 'Client visit started' : 'Break started automatically', visit ? `You left the office at ${time} for ${visit.client}.` : `You left the office at ${time}. This time counts as a break until you are back.`);
+        emit('BREAK_START');
+      } else if (insideNow && onBreak && lastBreak!.source === 'geofence') {
+        await add('BREAK_END', 'auto');
+        action = 'break_end';
+        const mins = Math.round((+inp.at - +lastBreak!.at) / 60000);
+        await this.notify.toAdmins('zone_back', `${e.name} is back in the office`, `${e.employeeCode} came back at ${time} after ${mins} min.`);
+        await this.notify.toEmployee(employeeId, 'auto_break_end', 'Welcome back', `Break ended at ${time} (${mins} min).`);
+        emit('BREAK_END');
+      }
+    } else if (insideNow && !inExtra && afterEnd && (await this.leave.setting('extraHoursEnabled', true))) {
+      await add('EXTRA_IN', 'auto');
+      action = 'extra_start';
+      await this.notify.toAdmins('extra_start', `${e.name} came back after the shift`, `${e.employeeCode} is back in the office at ${time}. Counting extra hours.`);
+      await this.notify.toEmployee(employeeId, 'extra_start', 'Extra hours started', `You are back in the office at ${time}. This time counts as extra hours.`);
+      emit('EXTRA_IN');
+    } else if (leaving && inExtra) {
+      await add('EXTRA_OUT', 'auto');
+      const r2 = await this.finalize(rec.id, rec.checkOut);
+      action = 'extra_end';
+      await this.notify.toAdmins('extra_end', `${e.name} left after extra hours`, `${e.employeeCode} left at ${time}. Extra hours today: ${r2.extraMinutes} min.`);
+      await this.notify.toEmployee(employeeId, 'extra_end', 'Extra hours recorded', `You left at ${time}. Extra hours today: ${Math.floor(r2.extraMinutes / 60)}h ${r2.extraMinutes % 60}m.`);
+      emit('EXTRA_OUT');
+    }
+    return { action, inside: insideNow, outsideM: out == null ? null : Math.round(out) };
+  }
+
+  /** Web app (iPhone) only reports while it is open: alert admins once when a checked-in employee's phone goes quiet in shift hours. */
+  async locationGaps(now = new Date()) {
+    const gap = Number(await this.leave.setting('locationGapMinutes', 30));
+    if (!(gap > 0)) return;
+    const open = await this.prisma.attendanceRecord.findMany({
+      where: { checkIn: { not: null }, checkOut: null, employee: { devices: { some: { active: true, platform: 'WEB' } } } },
+      include: { employee: { include: { shift: true, office: true } } },
+    });
+    for (const r of open) {
+      const tz = r.employee.office?.timezone || 'Asia/Kolkata', l = localParts(now, tz), sh = r.employee.shift;
+      if (!sh || l.minutes >= hm(sh.endTime) || l.date !== r.date.toISOString().slice(0, 10)) continue;
+      const p = await this.prisma.presence.findUnique({ where: { employeeId_date: { employeeId: r.employeeId, date: r.date } } });
+      const last = p?.zoneAt || r.checkIn!;
+      if (+now - +last < gap * 60e3 || p?.unknownAlertAt) continue;
+      await this.prisma.presence.updateMany({ where: { employeeId: r.employeeId, date: r.date }, data: { unknownAlertAt: now } });
+      const t = new Intl.DateTimeFormat('en-IN', { timeZone: tz, hour: '2-digit', minute: '2-digit' }).format(last);
+      await this.notify.toAdmins('location_unknown', `No location from ${r.employee.name}`, `${r.employee.employeeCode} uses the web app and it has not sent a location since ${t} (app closed or phone locked). Leaving the office cannot be detected until it is opened again.`);
+      await this.notify.toEmployee(r.employeeId, 'open_app', 'Keep RarevoAtt open', 'Open RarevoAtt so your attendance and breaks are recorded correctly.');
+    }
   }
 
   private async savePhoto(eventId: string, f: Express.Multer.File) {
@@ -294,6 +422,7 @@ export class AttendanceService {
   @Cron('*/15 * * * *')
   async sweep() {
     await this.autoClose().catch(err => console.error('autoClose failed', err));
+    await this.locationGaps().catch(err => console.error('locationGaps failed', err));
     const emps = await this.prisma.employee.findMany({ where: { active: true, officeId: { not: null } }, include: { office: true, shift: true } });
     for (const e of emps) {
       const tz = e.office!.timezone, l = localParts(new Date(), tz), date = dateOnly(l.date);
@@ -301,8 +430,8 @@ export class AttendanceService {
       const rec = await this.prisma.attendanceRecord.findUnique({ where: { employeeId_date: { employeeId: e.id, date } } });
       const holiday = await this.prisma.holiday.findUnique({ where: { date } });
       if (holiday) { if (!rec) await this.prisma.attendanceRecord.create({ data: { employeeId: e.id, officeId: e.officeId, date, status: 'HOLIDAY' } }); continue; }
-      const leave = await this.prisma.leaveRequest.findFirst({ where: { employeeId: e.id, status: 'APPROVED', fromDate: { lte: date }, toDate: { gte: date } } });
-      if (leave) { if (!rec) await this.prisma.attendanceRecord.create({ data: { employeeId: e.id, officeId: e.officeId, date, status: 'LEAVE' } }); continue; }
+      const leave = await this.prisma.leaveRequest.findFirst({ where: { employeeId: e.id, status: 'APPROVED', OR: [{ dates: { has: date } }, { dates: { isEmpty: true }, fromDate: { lte: date }, toDate: { gte: date } }] } });
+      if (leave) { if (!rec) await this.prisma.attendanceRecord.create({ data: { employeeId: e.id, officeId: e.officeId, date, status: 'LEAVE', leaveDeduct: leave.lopDates.some(d => +d === +date) ? 'LOP' : null } }); continue; }
       const start = hm(s.startTime), end = hm(s.endTime);
       // Web app users can't get reminders scheduled on the phone: send "time to check in" at shift start.
       if (!rec && l.minutes >= start && l.minutes < start + 15) {
@@ -312,8 +441,13 @@ export class AttendanceService {
       }
       if (!rec && l.minutes >= start + s.lateAfterMinutes + 60 && l.minutes < start + s.lateAfterMinutes + 75)
         await this.notify.toAdmins('no_attendance', `${e.name} has not recorded attendance`, `${e.employeeCode} has not checked in today.`);
-      if (!rec && l.minutes >= end + 60)
-        await this.prisma.attendanceRecord.create({ data: { employeeId: e.id, officeId: e.officeId, date, status: 'ABSENT' } });
+      if (!rec && l.minutes >= end + 60) {
+        // Absent: uses one leave if this month still allows it, otherwise loss of pay.
+        const deduct = await this.leave.absenceDeduct(e.id, date);
+        await this.prisma.attendanceRecord.create({ data: { employeeId: e.id, officeId: e.officeId, date, status: 'ABSENT', leaveDeduct: deduct } });
+        await this.notify.toEmployee(e.id, 'absent', 'Marked absent today', deduct === 'LEAVE' ? 'No attendance today. One leave was used from your balance.' : 'No attendance today and no leave left this month: counted as loss of pay.');
+        await this.notify.toAdmins('absent', `${e.name} marked absent`, `${e.employeeCode}: ${deduct === 'LEAVE' ? 'one leave used' : 'loss of pay (no leave left this month)'}.`);
+      }
       if (rec?.checkIn && !rec.checkOut && l.minutes >= end + 30 && l.minutes < end + 45)
         await this.notify.toEmployee(e.id, 'checkout_reminder', 'Check-out reminder', 'Your shift has ended. Remember to check out.');
     }

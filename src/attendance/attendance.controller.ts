@@ -9,6 +9,7 @@ import { AttendanceService, PresenceStage, UPLOAD_DIR, deviceTime } from './atte
 import { WebAuthnService } from '../web/web.controller';
 import { dateOnly, localParts } from '../common/time';
 import { audit } from '../common/audit';
+import { zoneForApp } from '../common/zone';
 
 export function rangeFor(q: { range?: string; from?: string; to?: string }, tz = 'Asia/Kolkata') {
   const today = dateOnly(localParts(new Date(), tz).date);
@@ -29,6 +30,7 @@ export class MyAttendanceController {
 
   @Post('punch') @UseInterceptors(FileInterceptor('photo', { limits: { fileSize: 6 * 1024 * 1024 } }))
   async punch(@User() u: Principal, @UploadedFile() photo: Express.Multer.File, @Body() b: any) {
+    if (!['CHECK_IN', 'CHECK_OUT', 'BREAK_START', 'BREAK_END'].includes(b.type)) throw new BadRequestException('Unknown attendance type');
     // Web app: "fingerprint / Face ID" must carry the passkey signature, checked here (the native app's OS check is trusted).
     if (b.method === 'biometric' && !photo && u.kind === 'employee' && u.deviceId && b.source !== 'geofence') {
       const dev = await this.prisma.deviceRegistration.findUnique({ where: { employeeId_deviceId: { employeeId: u.id, deviceId: u.deviceId } }, select: { platform: true } });
@@ -57,6 +59,16 @@ export class MyAttendanceController {
     return this.svc.presence(u.id, { stage: stage as PresenceStage, at, latitude: num(b.latitude), longitude: num(b.longitude), method: b.method === 'biometric' ? 'biometric' : b.method === 'selfie' ? 'selfie' : undefined, offline });
   }
 
+  /** Where the phone is after check-in: the server turns leaving/returning into breaks, check-out and extra hours. */
+  @Post('zone')
+  zone(@User() u: Principal, @Body() b: any) {
+    const offline = b.offline === true || b.offline === 'true';
+    const at = b.at ? deviceTime(new Date(b.at), b.deviceNow ? new Date(b.deviceNow) : undefined) : new Date();
+    if (isNaN(+at)) throw new BadRequestException('Invalid time');
+    const num = (v: any) => (v == null || v === '' || isNaN(+v) ? undefined : +v);
+    return this.svc.zone(u.id, { at, latitude: num(b.latitude), longitude: num(b.longitude), inside: typeof b.inside === 'boolean' ? b.inside : undefined, offline, clientId: typeof b.clientId === 'string' ? b.clientId.slice(0, 100) : undefined });
+  }
+
   @Get('today')
   async today(@User() u: Principal) {
     const e = await this.prisma.employee.findUniqueOrThrow({ where: { id: u.id }, include: { office: { include: { geofence: true } }, shift: true } });
@@ -67,7 +79,7 @@ export class MyAttendanceController {
       this.prisma.presence.findUnique({ where: { employeeId_date: { employeeId: u.id, date } } }),
     ]);
     // Geofence config for the device's native geofencing
-    return { record, presence, serverTime: new Date(), office: e.office && { id: e.office.id, name: e.office.name, timezone: tz, latitude: e.office.geofence?.latitude, longitude: e.office.geofence?.longitude, radiusM: e.office.geofence?.radiusM }, shift: e.shift };
+    return { record, presence, serverTime: new Date(), office: e.office && { id: e.office.id, name: e.office.name, timezone: tz, ...(zoneForApp(e.office.geofence) || {}) }, shift: e.shift };
   }
 
   @Get('calendar')

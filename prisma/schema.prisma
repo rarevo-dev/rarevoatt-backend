@@ -29,6 +29,8 @@ enum EventType {
   CHECK_OUT
   BREAK_START
   BREAK_END
+  EXTRA_IN
+  EXTRA_OUT
 }
 
 enum VerifyStatus {
@@ -94,6 +96,7 @@ model Employee {
   presences     Presence[]
   deviceEvents  DeviceEvent[]
   deviceRequests DeviceRequest[]
+  visits        ClientVisit[]
   joinedAt      DateTime             @default(now())
   createdAt     DateTime             @default(now())
 }
@@ -129,6 +132,12 @@ model OfficeGeofence {
   latitude  Float
   longitude Float
   radiusM   Int    @default(150)
+  shape       String @default("CIRCLE") // CIRCLE | SQUARE (rectangle drawn on the building)
+  northM      Float? // SQUARE: metres from the centre to each side
+  southM      Float?
+  eastM       Float?
+  westM       Float?
+  rotationDeg Float  @default(0)
 }
 
 model Shift {
@@ -169,6 +178,9 @@ model AttendanceRecord {
   breakMinutes  Int               @default(0)
   lateMinutes   Int               @default(0)
   overtimeMin   Int               @default(0)
+  visitMinutes  Int               @default(0) // approved client visits away from the office (counted as work)
+  extraMinutes  Int               @default(0) // came back after the shift ended
+  leaveDeduct   String?           // absent day: LEAVE (one leave used) | LOP (loss of pay)
   verifyStatus  VerifyStatus?
   events        AttendanceEvent[]
 
@@ -213,6 +225,9 @@ model Presence {
   longitude  Float?
   distanceM  Float?
   offline    Boolean   @default(false)
+  zoneInside     Boolean?  // last zone state reported after check-in
+  zoneAt         DateTime? // last location report from the phone
+  unknownAlertAt DateTime? // admins alerted that the phone stopped reporting
   updatedAt  DateTime  @updatedAt
 
   @@unique([employeeId, date])
@@ -233,6 +248,9 @@ model LeaveType {
   id       String         @id @default(uuid())
   name     String         @unique
   daysYear Int            @default(12)
+  carryForward Boolean        @default(true)  // unused monthly share moves to the next month
+  monthlyLimit Float?         // max days usable per month (default: yearly / 12 plus carried days)
+  forAbsence   Boolean        @default(false) // absent days use this leave type
   requests LeaveRequest[]
 }
 
@@ -245,6 +263,10 @@ model LeaveRequest {
   fromDate    DateTime    @db.Date
   toDate      DateTime    @db.Date
   reason      String?
+  dates       DateTime[]  @db.Date // the chosen days (may be non-continuous)
+  paidDays    Float       @default(0)
+  lopDays     Float       @default(0)
+  lopDates    DateTime[]  @db.Date
   status      LeaveStatus @default(PENDING)
   decidedBy   String?
   decidedAt   DateTime?
@@ -344,6 +366,8 @@ model DeviceRequest {
   latitude   Float?
   longitude  Float?
   status     String    @default("PENDING") // PENDING | APPROVED | REJECTED
+  kind       String    @default("DEVICE") // DEVICE (logged in elsewhere) | RELOGIN (logged out, wants to log in again)
+  usedAt     DateTime? // approved and used to log in
   adminNote  String?
   decidedBy  String?
   decidedAt  DateTime?
@@ -369,4 +393,23 @@ model AppRelease {
 model Setting {
   key   String @id
   value Json
+}
+
+model ClientVisit {
+  id         String    @id @default(uuid())
+  employeeId String
+  employee   Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  date       DateTime  @db.Date
+  fromAt     DateTime
+  toAt       DateTime
+  client     String
+  purpose    String?
+  status     String    @default("PENDING") // PENDING | APPROVED | REJECTED
+  adminNote  String?
+  decidedBy  String?
+  decidedAt  DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@index([employeeId, date])
+  @@index([status, createdAt])
 }

@@ -2,6 +2,16 @@ import { Body, Controller, Delete, Get, Param, Patch, Post, ForbiddenException }
 import { PrismaService } from '../common/prisma.service';
 import { Kind, Principal, User } from '../common/auth.guard';
 import { audit } from '../common/audit';
+import { coverRadius } from '../common/zone';
+
+/** Circle (radius) or square drawn on the building (metres from the centre to each side, at least 5 m). */
+function geoData(b: any) {
+  const square = b.shape === 'SQUARE';
+  const m = (v: any) => Math.max(5, Math.min(2000, +v || 20));
+  const sides = square ? { northM: m(b.northM), southM: m(b.southM), eastM: m(b.eastM), westM: m(b.westM) } : { northM: null, southM: null, eastM: null, westM: null };
+  return { latitude: +b.latitude, longitude: +b.longitude, shape: square ? 'SQUARE' : 'CIRCLE', ...sides, rotationDeg: square ? ((+b.rotationDeg || 0) % 360) : 0,
+    radiusM: square ? coverRadius({ shape: 'SQUARE', ...(sides as any) }) : +b.radiusM || 150 };
+}
 
 const officeData = (b: any) => ({ name: b.name, address: b.address, timezone: b.timezone, active: b.active });
 
@@ -18,7 +28,7 @@ export class OfficesController {
 
   @Post()
   async create(@User() u: Principal, @Body() b: any) {
-    const o = await this.prisma.office.create({ data: { ...officeData(b), geofence: { create: { latitude: +b.latitude, longitude: +b.longitude, radiusM: +b.radiusM || 150 } } }, include: { geofence: true } });
+    const o = await this.prisma.office.create({ data: { ...officeData(b), geofence: { create: geoData(b) } }, include: { geofence: true } });
     if (b.employeeIds?.length) await this.prisma.employee.updateMany({ where: { id: { in: b.employeeIds } }, data: { officeId: o.id } });
     await audit(this.prisma, u, 'office.create', o.id);
     return o;
@@ -29,7 +39,7 @@ export class OfficesController {
     this.check(u, id);
     const o = await this.prisma.office.update({
       where: { id }, data: { ...officeData(b),
-        geofence: b.latitude !== undefined ? { upsert: { create: { latitude: +b.latitude, longitude: +b.longitude, radiusM: +b.radiusM || 150 }, update: { latitude: +b.latitude, longitude: +b.longitude, radiusM: +b.radiusM || 150 } } } : undefined },
+        geofence: b.latitude !== undefined ? { upsert: { create: geoData(b), update: geoData(b) } } : undefined },
       include: { geofence: true },
     });
     if (b.employeeIds) await this.prisma.employee.updateMany({ where: { id: { in: b.employeeIds } }, data: { officeId: id } });

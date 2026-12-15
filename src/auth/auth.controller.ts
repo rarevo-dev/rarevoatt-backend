@@ -50,8 +50,22 @@ export class AuthController {
         activeDevice: { name: describe(other), platform: other.platform, since: other.lastSeen }, requestPending: !!pending,
       });
     }
+    const approval = await this.devices.approvalFor(e.id, d.deviceId);
+    if (approval === false) {
+      await this.devices.event(e.id, 'BLOCKED', d, { note: 'Login after logout needs admin approval' });
+      const pending = await this.prisma.deviceRequest.findFirst({ where: { employeeId: e.id, deviceId: d.deviceId, status: 'PENDING' } });
+      const rejected = !pending && await this.prisma.deviceRequest.findFirst({ where: { employeeId: e.id, deviceId: d.deviceId, status: 'REJECTED' }, orderBy: { decidedAt: 'desc' } });
+      throw new ConflictException({
+        statusCode: 409, code: 'APPROVAL_REQUIRED',
+        message: pending ? 'Your login request is waiting for your admin. You can log in once it is approved.'
+          : 'You logged out earlier, so your admin must approve this login. Send a request to your admin.',
+        requestPending: !!pending, lastRejected: rejected ? { note: rejected.adminNote, at: rejected.decidedAt } : null,
+      });
+    }
     const { device, isNew } = await this.devices.login(e.id, d);
-    if (isNew) await this.notify.toAdmins('device_new', `${e.name} logged in on a new device`, `${e.employeeCode}: ${describe(d)}${d.latitude != null ? ` at ${mapLink(d.latitude, d.longitude!)}` : ''}.`);
+    const where = d.latitude != null ? ` at ${mapLink(d.latitude, d.longitude!)}` : '';
+    if (isNew) await this.notify.toAdmins('device_new', `${e.name} logged in on a new device`, `${e.employeeCode}: ${describe(d)}${where}.`);
+    else await this.notify.toAdmins('device_login', `${e.name} logged in`, `${e.employeeCode} logged in again on the same device (${describe(d)})${approval ? ' with your approval' : ''}${where}.`);
     await audit(this.prisma, { kind: 'employee', id: e.id }, 'employee.login', d.deviceId);
     const token = await this.jwt.signAsync({ sub: e.id, kind: 'employee', tv: e.credential!.tokenVersion, did: device.deviceId }, { expiresIn: '60d' });
     return { token, mustChangePassword: e.credential!.mustChangePassword, employee: { id: e.id, name: e.name, employeeCode: e.employeeCode } };
@@ -90,7 +104,11 @@ export class AuthController {
   async logout(@User() u: Principal, @Body() b: any, @Req() req: Request) {
     if (u.kind === 'employee') {
       const d = deviceFrom({ ...b, deviceId: b.deviceId || u.deviceId }, clientIp(req));
-      if (d) await this.devices.logout(u.id, d);
+      if (d) {
+        await this.devices.logout(u.id, d);
+        const e = await this.prisma.employee.findUnique({ where: { id: u.id } });
+        if (e) await this.notify.toAdmins('device_logout', `${e.name} logged out`, `${e.employeeCode} logged out of ${describe(d)}${d.latitude != null ? ` at ${mapLink(d.latitude, d.longitude!)}` : ''}. Logging in again needs your approval.`);
+      }
     }
     return { ok: true };
   }
