@@ -3,6 +3,10 @@ import { PrismaService } from '../common/prisma.service';
 import { Kind, Principal, User } from '../common/auth.guard';
 import { audit } from '../common/audit';
 import { coverRadius } from '../common/zone';
+import { BadRequestException, Req } from '@nestjs/common';
+import { Request } from 'express';
+import { isIP } from 'net';
+import { clientIp, normBssid } from '../common/wifi';
 
 /** Circle (radius) or square drawn on the building (metres from the centre to each side, at least 5 m). */
 function geoData(b: any) {
@@ -23,7 +27,7 @@ export class OfficesController {
 
   @Get()
   list(@User() u: Principal) {
-    return this.prisma.office.findMany({ where: u.kind === 'admin' && u.officeIds ? { id: { in: u.officeIds } } : {}, include: { geofence: true, shifts: true, _count: { select: { employees: true } } }, orderBy: { name: 'asc' } });
+    return this.prisma.office.findMany({ where: u.kind === 'admin' && u.officeIds ? { id: { in: u.officeIds } } : {}, include: { geofence: true, wifis: { orderBy: { createdAt: 'asc' } }, shifts: true, _count: { select: { employees: true } } }, orderBy: { name: 'asc' } });
   }
 
   @Post()
@@ -45,6 +49,45 @@ export class OfficesController {
     if (b.employeeIds) await this.prisma.employee.updateMany({ where: { id: { in: b.employeeIds } }, data: { officeId: id } });
     await audit(this.prisma, u, 'office.update', id, b);
     return o;
+  }
+
+  /** The admin's own public IP: "add the network I'm on now" while sitting in the office. */
+  @Get('my-ip')
+  myIp(@Req() req: Request) { return { ip: clientIp(req) }; }
+
+  /** Office WiFi: needs a router ID (Android) and/or the office public IP (Android + web app). */
+  @Post(':id/wifi')
+  async addWifi(@User() u: Principal, @Param('id') id: string, @Body() b: any) {
+    this.check(u, id);
+    const bssid = b.bssid ? normBssid(b.bssid) : null;
+    if (b.bssid && !bssid) throw new BadRequestException('Router ID must look like aa:bb:cc:dd:ee:ff');
+    const publicIp = b.publicIp ? String(b.publicIp).trim() : null;
+    if (publicIp && !isIP(publicIp)) throw new BadRequestException('Public IP is not a valid IP address');
+    if (!bssid && !publicIp) throw new BadRequestException('Enter the router ID or the public IP');
+    const w = await this.prisma.officeWifi.create({ data: { officeId: id, label: String(b.label || b.ssid || 'Office WiFi').slice(0, 80), ssid: b.ssid ? String(b.ssid).slice(0, 64) : null, bssid, publicIp } });
+    await audit(this.prisma, u, 'office.wifi.add', id, { label: w.label });
+    return w;
+  }
+
+  /** WiFi seen by employees' phones inside the office area (last 30 days), not yet added. */
+  @Get(':id/wifi/seen')
+  async seenWifi(@User() u: Principal, @Param('id') id: string) {
+    this.check(u, id);
+    const [seen, added] = await Promise.all([
+      this.prisma.wifiSighting.findMany({ where: { officeId: id, seenAt: { gte: new Date(Date.now() - 30 * 864e5) } }, orderBy: { seenAt: 'desc' }, take: 50 }),
+      this.prisma.officeWifi.findMany({ where: { officeId: id }, select: { bssid: true, publicIp: true } }),
+    ]);
+    const names = new Map((await this.prisma.employee.findMany({ where: { id: { in: seen.map(s => s.employeeId!).filter(Boolean) } }, select: { id: true, name: true } })).map(e => [e.id, e.name]));
+    return seen.filter(s => !added.some(a => (s.bssid && a.bssid === s.bssid) || (!s.bssid && s.publicIp && a.publicIp === s.publicIp)))
+      .map(s => ({ ...s, employeeName: s.employeeId ? names.get(s.employeeId) : null }));
+  }
+
+  @Delete(':id/wifi/:wifiId')
+  async removeWifi(@User() u: Principal, @Param('id') id: string, @Param('wifiId') wifiId: string) {
+    this.check(u, id);
+    await this.prisma.officeWifi.deleteMany({ where: { id: wifiId, officeId: id } });
+    await audit(this.prisma, u, 'office.wifi.remove', id, { wifiId });
+    return { ok: true };
   }
 
   /** Deletes the office. Employees and shifts are unassigned; past attendance stays (without office). */

@@ -135,6 +135,8 @@ model Employee {
   /// Per-employee attendance rules; a missing key uses the shift / company value (see attendance/rules.ts).
   /// { breakMinutes?, breakPaid?, maxExitMinutes?, maxExitsPerDay?, wfhMonthlyLimit? }
   attendanceRules Json?
+  /// Special access: check in / out from anywhere (no office area or WiFi), with fingerprint / face / selfie.
+  anywhereAccess Boolean            @default(false)
   joinedAt      DateTime             @default(now())
   createdAt     DateTime             @default(now())
 }
@@ -156,11 +158,42 @@ model Office {
   timezone     String             @default("Asia/Kolkata")
   active       Boolean            @default(true)
   geofence     OfficeGeofence?
+  wifis        OfficeWifi[]
   employees    Employee[]
   shifts       Shift[]
   admins       Admin[]            @relation("AdminOffices")
   records      AttendanceRecord[]
   createdAt    DateTime           @default(now())
+}
+
+/// Office WiFi: being on one of these counts as being at the office (instead of GPS).
+/// bssid = router ID read by the Android app; publicIp = the office internet IP seen by the server (works for the web app too).
+model OfficeWifi {
+  id        String   @id @default(uuid())
+  officeId  String
+  office    Office   @relation(fields: [officeId], references: [id], onDelete: Cascade)
+  label     String
+  ssid      String?
+  bssid     String?
+  publicIp  String?
+  createdAt DateTime @default(now())
+
+  @@index([officeId])
+}
+
+/// WiFi an employee's phone was on while GPS put it inside the office area. The admin can add it as office WiFi in one tap.
+model WifiSighting {
+  id         String   @id @default(uuid())
+  officeId   String
+  key        String   // bssid or "ip:<address>": one row per network
+  ssid       String?
+  bssid      String?
+  publicIp   String?
+  employeeId String?
+  seenAt     DateTime @default(now())
+  count      Int      @default(1)
+
+  @@unique([officeId, key])
 }
 
 model OfficeGeofence {
@@ -273,6 +306,7 @@ model AttendanceEvent {
   arrivedAt   DateTime?         // when the phone entered the office geofence
   clientId    String?           @unique // idempotency key from device
   offline     Boolean           @default(false) // captured without internet, sent later
+  wifi        String?           // office WiFi matched at the punch: "bssid" | "ip" (null = not on office WiFi)
   receivedAt  DateTime          @default(now()) // when the server got it
   photo       AttendancePhoto?
 }

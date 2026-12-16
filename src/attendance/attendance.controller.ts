@@ -11,6 +11,9 @@ import { WebAuthnService } from '../web/web.controller';
 import { dateOnly, localParts } from '../common/time';
 import { audit } from '../common/audit';
 import { zoneForApp } from '../common/zone';
+import { Request } from 'express';
+import { Req } from '@nestjs/common';
+import { clientIp } from '../common/wifi';
 
 export function rangeFor(q: { range?: string; from?: string; to?: string }, tz = 'Asia/Kolkata') {
   const today = dateOnly(localParts(new Date(), tz).date);
@@ -30,8 +33,8 @@ export class MyAttendanceController {
   constructor(private svc: AttendanceService, private prisma: PrismaService, private webauthn: WebAuthnService) {}
 
   @Post('punch') @UseInterceptors(FileInterceptor('photo', { limits: { fileSize: 6 * 1024 * 1024 } }))
-  async punch(@User() u: Principal, @UploadedFile() photo: Express.Multer.File, @Body() b: any) {
-    if (!['CHECK_IN', 'CHECK_OUT', 'BREAK_START', 'BREAK_END'].includes(b.type)) throw new BadRequestException('Unknown attendance type');
+  async punch(@User() u: Principal, @UploadedFile() photo: Express.Multer.File, @Body() b: any, @Req() req: Request) {
+    if (!['CHECK_IN', 'CHECK_OUT', 'BREAK_START', 'BREAK_END', 'EXTRA_IN', 'EXTRA_OUT'].includes(b.type)) throw new BadRequestException('Unknown attendance type');
     // Web app: "fingerprint / Face ID" must carry the passkey signature, checked here (the native app's OS check is trusted).
     if (b.method === 'biometric' && !photo && u.kind === 'employee' && u.deviceId && b.source !== 'geofence') {
       const dev = await this.prisma.deviceRegistration.findUnique({ where: { employeeId_deviceId: { employeeId: u.id, deviceId: u.deviceId } }, select: { platform: true } });
@@ -45,7 +48,8 @@ export class MyAttendanceController {
     const offline = b.offline === 'true' || b.offline === true;
     const capturedAt = offline && b.capturedAt ? deviceTime(new Date(b.capturedAt), b.deviceNow ? new Date(b.deviceNow) : undefined) : undefined;
     if (capturedAt && isNaN(+capturedAt)) throw new BadRequestException('Invalid capture time');
-    return this.svc.punch(u.id, { type: b.type as EventType, latitude: b.latitude != null ? +b.latitude : undefined, longitude: b.longitude != null ? +b.longitude : undefined, clientId: b.clientId, source: b.source === 'geofence' ? 'geofence' : 'app', photo, method: b.method === 'biometric' ? 'biometric' : b.method === 'selfie' ? 'selfie' : undefined, arrivedAt: b.arrivedAt ? new Date(b.arrivedAt) : undefined, at: capturedAt, offline: !!capturedAt });
+    return this.svc.punch(u.id, { type: b.type as EventType, latitude: b.latitude != null ? +b.latitude : undefined, longitude: b.longitude != null ? +b.longitude : undefined, clientId: b.clientId, source: b.source === 'geofence' ? 'geofence' : 'app', photo, method: b.method === 'biometric' ? 'biometric' : b.method === 'selfie' ? 'selfie' : undefined, arrivedAt: b.arrivedAt ? new Date(b.arrivedAt) : undefined, at: capturedAt, offline: !!capturedAt,
+      ssid: typeof b.ssid === 'string' ? b.ssid.slice(0, 64) : undefined, bssid: typeof b.bssid === 'string' ? b.bssid.slice(0, 32) : undefined, ip: clientIp(req) });
   }
 
   /** Live presence before check-in: ARRIVED / VERIFYING / CANCELLED / LEFT. Sent by the app as it happens (or later if offline). */
@@ -62,12 +66,20 @@ export class MyAttendanceController {
 
   /** Where the phone is after check-in: the server turns leaving/returning into breaks, check-out and extra hours. */
   @Post('zone')
-  zone(@User() u: Principal, @Body() b: any) {
+  zone(@User() u: Principal, @Body() b: any, @Req() req: Request) {
     const offline = b.offline === true || b.offline === 'true';
     const at = b.at ? deviceTime(new Date(b.at), b.deviceNow ? new Date(b.deviceNow) : undefined) : new Date();
     if (isNaN(+at)) throw new BadRequestException('Invalid time');
     const num = (v: any) => (v == null || v === '' || isNaN(+v) ? undefined : +v);
-    return this.svc.zone(u.id, { at, latitude: num(b.latitude), longitude: num(b.longitude), inside: typeof b.inside === 'boolean' ? b.inside : undefined, offline, clientId: typeof b.clientId === 'string' ? b.clientId.slice(0, 100) : undefined });
+    return this.svc.zone(u.id, { at, latitude: num(b.latitude), longitude: num(b.longitude), inside: typeof b.inside === 'boolean' ? b.inside : undefined, offline, clientId: typeof b.clientId === 'string' ? b.clientId.slice(0, 100) : undefined,
+      bssid: typeof b.bssid === 'string' ? b.bssid.slice(0, 32) : undefined, ip: offline ? null : clientIp(req) });
+  }
+
+  /** Is this phone on the office WiFi right now? The web app cannot read WiFi, so the server checks the internet IP. */
+  @Get('wifi')
+  wifi(@User() u: Principal, @Req() req: Request, @Query() q: any) {
+    const num = (v: any) => (v == null || v === '' || isNaN(+v) ? undefined : +v);
+    return this.svc.wifiStatus(u.id, { ssid: typeof q.ssid === 'string' ? q.ssid : undefined, bssid: typeof q.bssid === 'string' ? q.bssid : undefined, ip: clientIp(req), latitude: num(q.latitude), longitude: num(q.longitude) });
   }
 
   @Get('today')
@@ -81,7 +93,7 @@ export class MyAttendanceController {
     ]);
     const [day, wfhReq, { rules }] = await Promise.all([record ? this.svc.dayNumbers(record) : null, this.svc.wfhOn(u.id, date), loadRules(this.prisma, u.id)]);
     // Geofence config for the device's native geofencing. wfhToday: check in / out from home today.
-    return { record, presence, day, rules, wfhToday: !!wfhReq && rules.wfhRequiresCheckIn, serverTime: new Date(), office: e.office && { id: e.office.id, name: e.office.name, timezone: tz, ...(zoneForApp(e.office.geofence) || {}) }, shift: e.shift };
+    return { record, presence, day, rules, anywhere: e.anywhereAccess, wfhToday: !!wfhReq && rules.wfhRequiresCheckIn, serverTime: new Date(), office: e.office && { id: e.office.id, name: e.office.name, timezone: tz, ...(zoneForApp(e.office.geofence) || {}) }, shift: e.shift };
   }
 
   @Get('calendar')
@@ -119,7 +131,7 @@ export class AttendanceController {
       include: {
         office: { select: { name: true } }, department: { select: { id: true, name: true } },
         shift: { select: { startTime: true, endTime: true, minWorkMinutes: true, weeklyOffDays: true, verifyMethod: true, breakMinutes: true } },
-        records: { where: { date: today }, include: { events: { orderBy: { at: 'asc' }, select: { id: true, type: true, at: true, verify: true, distanceM: true, method: true, source: true, arrivedAt: true, offline: true, receivedAt: true, photo: { select: { id: true, deleted: true } } } } } },
+        records: { where: { date: today }, include: { events: { orderBy: { at: 'asc' }, select: { id: true, type: true, at: true, verify: true, distanceM: true, method: true, source: true, arrivedAt: true, offline: true, receivedAt: true, wifi: true, photo: { select: { id: true, deleted: true } } } } } },
         presences: { where: { date: today }, select: { stage: true, method: true, arrivedAt: true, stageAt: true, leftAt: true, distanceM: true, offline: true } },
       },
       orderBy: { name: 'asc' },
@@ -157,7 +169,7 @@ export class AttendanceController {
         employeeId: q.employeeId || undefined,
         employee: { ...employeeScope(u), departmentId: q.departmentId || undefined },
       },
-      include: { employee: { select: { name: true, employeeCode: true, department: { select: { name: true } } } }, office: { select: { name: true } }, events: { select: { id: true, type: true, at: true, verify: true, distanceM: true, method: true, offline: true, receivedAt: true, photo: { select: { id: true, deleted: true } } } } },
+      include: { employee: { select: { name: true, employeeCode: true, department: { select: { name: true } } } }, office: { select: { name: true } }, events: { select: { id: true, type: true, at: true, verify: true, distanceM: true, method: true, offline: true, receivedAt: true, wifi: true, photo: { select: { id: true, deleted: true } } } } },
       orderBy: [{ date: 'desc' }, { checkIn: 'asc' }],
       take: 1000,
     });

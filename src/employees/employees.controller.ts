@@ -118,7 +118,7 @@ export class EmployeesController {
   @Patch(':id')
   async update(@User() u: Principal, @Param('id') id: string, @Body() b: any) {
     await this.get(u, id);
-    const allowed = ['name', 'email', 'phone', 'designation', 'departmentId', 'officeId', 'shiftId', 'active', 'photoUrl'];
+    const allowed = ['name', 'email', 'phone', 'designation', 'departmentId', 'officeId', 'shiftId', 'active', 'photoUrl', 'anywhereAccess'];
     const data = Object.fromEntries(Object.entries(b).filter(([k]) => allowed.includes(k)));
     const e = await this.prisma.employee.update({ where: { id }, data });
     if (b.active === false) await this.devices.logoutAll(id, 'ADMIN_LOGOUT', { note: 'Employee deactivated', byAdminId: u.id });
