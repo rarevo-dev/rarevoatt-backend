@@ -434,6 +434,51 @@ export class AttendanceService {
     return { action, inside: insideNow, outsideM: out == null ? null : Math.round(out) };
   }
 
+  /**
+   * Every 5 min: someone who reached the office but did not confirm check-in (fingerprint / face / selfie) within
+   * the set minutes is checked in automatically at their arrival time, marked UNVERIFIED.
+   * Setting autoCheckInMinutes (default 15, 0 = off). Not on weekly offs, holidays, leave, or after the shift.
+   */
+  @Cron('*/5 * * * *')
+  async autoCheckIns(now = new Date()) {
+    const after = Number(await this.leave.setting<any>('autoCheckInMinutes', 15));
+    if (!(after > 0)) return 0;
+    const waiting = await this.prisma.presence.findMany({
+      where: { stage: { in: ['ARRIVED', 'VERIFYING'] }, arrivedAt: { lte: new Date(+now - after * 60e3), gte: new Date(+now - 20 * 3600e3) }, employee: { active: true } },
+      include: { employee: { include: { shift: true, office: true } } },
+    });
+    let done = 0;
+    for (const p of waiting) {
+      const e = p.employee, sh = e.shift, tz = e.office?.timezone || 'Asia/Kolkata';
+      const arrived = localParts(p.arrivedAt, tz), nowL = localParts(now, tz);
+      if (arrived.date !== nowL.date || +p.date !== +dateOnly(nowL.date)) continue; // only today's arrival
+      if (sh?.weeklyOffDays.includes(nowL.dow)) continue;
+      const start = sh ? hm(sh.startTime) : 9 * 60 + 30, end = sh ? hm(sh.endTime) : 18 * 60 + 30;
+      if (end > start && nowL.minutes >= end) continue; // shift is over
+      const date = p.date;
+      if (await this.prisma.holiday.findUnique({ where: { date } })) continue;
+      const leave = await this.prisma.leaveRequest.findFirst({ where: { employeeId: e.id, status: 'APPROVED', kind: { not: 'WFH' }, OR: [{ dates: { has: date } }, { dates: { isEmpty: true }, fromDate: { lte: date }, toDate: { gte: date } }] } });
+      if (leave) continue;
+      const rec = await this.prisma.attendanceRecord.findUnique({ where: { employeeId_date: { employeeId: e.id, date } } });
+      if (rec?.checkIn) { await this.prisma.presence.update({ where: { id: p.id }, data: { stage: 'CHECKED_IN' } }); continue; }
+      const at = p.arrivedAt, local = localParts(at, tz);
+      const lateMinutes = local.minutes - (start + (sh?.graceMinutes ?? 10)) > 0 ? local.minutes - start : 0;
+      const record = await this.prisma.attendanceRecord.upsert({
+        where: { employeeId_date: { employeeId: e.id, date } },
+        create: { employeeId: e.id, officeId: e.officeId, date, checkIn: at, status: AttendanceStatus.WORKING, lateMinutes, verifyStatus: VerifyStatus.UNVERIFIED },
+        update: { checkIn: at, status: AttendanceStatus.WORKING, lateMinutes, verifyStatus: VerifyStatus.UNVERIFIED, officeId: e.officeId },
+      });
+      await this.prisma.attendanceEvent.create({ data: { recordId: record.id, employeeId: e.id, type: 'CHECK_IN', at, arrivedAt: at, latitude: p.latitude, longitude: p.longitude, distanceM: p.distanceM, verify: VerifyStatus.UNVERIFIED, source: 'system', method: 'auto' } });
+      await this.prisma.presence.update({ where: { id: p.id }, data: { stage: 'CHECKED_IN', method: null, stageAt: now } });
+      const time = new Intl.DateTimeFormat('en-IN', { timeZone: tz, hour: '2-digit', minute: '2-digit' }).format(at);
+      await this.notify.toEmployee(e.id, 'auto_checkin', `Checked in automatically at ${time}`, `You reached the office at ${time} but did not confirm within ${after} min, so you were checked in automatically (not verified).`);
+      await this.notify.toAdmins('auto_checkin', `${e.name} was checked in automatically`, `${e.employeeCode} reached the office at ${time} and did not confirm within ${after} min. Marked "not verified".`);
+      this.notify.emitAdmins('attendance', { employeeId: e.id, employeeCode: e.employeeCode, name: e.name, type: 'CHECK_IN', at, record });
+      done++;
+    }
+    return done;
+  }
+
   /** Every 5 min: an employee who left the office area longer than the rules allow gets one alert (admins too). */
   @Cron('*/5 * * * *')
   async exitAlerts(now = new Date()) {

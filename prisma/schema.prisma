@@ -39,6 +39,7 @@ enum VerifyStatus {
   OUTSIDE_RADIUS
   MANUAL
   FAILED
+  UNVERIFIED // checked in automatically: reached the office but did not confirm
 }
 
 enum LeaveStatus {
