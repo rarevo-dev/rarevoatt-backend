@@ -1,3 +1,4 @@
+import { AttendanceCleanup } from './attendance/cleanup';
 import { Module } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
 import { JwtModule } from '@nestjs/jwt';
@@ -29,6 +30,6 @@ import { VisitsController } from './visits/visits.controller';
     JwtModule.register({ global: true, secret: process.env.JWT_SECRET }),
   ],
   controllers: [HealthController, AuthController, EmployeesController, DepartmentsController, OfficesController, ShiftsController, AttendanceController, MyAttendanceController, LeaveController, NotificationsController, ReportsController, AppReleaseController, AdminReleaseController, AdminController, DevicesController, WebController, VisitsController],
-  providers: [{ provide: APP_GUARD, useClass: AuthGuard }, AttendanceService, NotificationsService, RealtimeGateway, DevicesService, WebAuthnService, LeaveService],
+  providers: [{ provide: APP_GUARD, useClass: AuthGuard }, AttendanceService, NotificationsService, RealtimeGateway, DevicesService, WebAuthnService, LeaveService, AttendanceCleanup],
 })
 export class AppModule {}

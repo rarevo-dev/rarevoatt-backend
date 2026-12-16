@@ -158,11 +158,14 @@ export class LeaveService {
     return { days, paid, lop };
   }
 
-  /** Absent day: uses one leave from the pool if the month still allows it, otherwise loss of pay. */
+  /**
+   * Absent day: takes one leave from the year's remaining balance (e.g. 14 -> 13), even beyond what the month has
+   * built up. Loss of pay only when the year has less than one day left.
+   */
   async absenceDeduct(employeeId: string, date: Date): Promise<'LEAVE' | 'LOP'> {
     if (!(await this.setting('absentUsesLeave', true))) return 'LOP';
     const months = await this.balance(employeeId, date.getUTCFullYear());
-    return months[date.getUTCMonth()].remaining >= 1 - 1e-9 ? 'LEAVE' : 'LOP';
+    return yearTotals(months, date.getUTCMonth() + 1).remainingYear >= 1 - 1e-9 ? 'LEAVE' : 'LOP';
   }
 
   private curMonth(year: number) {
