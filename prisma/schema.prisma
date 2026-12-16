@@ -227,11 +227,32 @@ model AttendanceRecord {
   shortHours    Boolean           @default(false) // worked less than the full-day minutes (but not a half day)
   wfh           Boolean           @default(false) // worked from home (approved request), checked in from home
   longExitAlertAt DateTime?       // last "out too long" alert for this day
+  statusOverride AttendanceStatus? // status set by an admin; wins over the calculated one
+  adjustNote    String?           // admin's note for the change
+  origStatus    AttendanceStatus? // status before the first admin change (to undo)
+  origLeaveDeduct String?         // leaveDeduct before the first admin change (to undo)
+  adminCreated  Boolean           @default(false) // record made by an admin change (undo deletes it)
+  adjustments   AttendanceAdjustment[]
   verifyStatus  VerifyStatus?
   events        AttendanceEvent[]
 
   @@unique([employeeId, date])
   @@index([date])
+}
+
+/// Time an admin marked as worked on a day (e.g. 14:00-15:00), counted as work even without check-in.
+model AttendanceAdjustment {
+  id         String           @id @default(uuid())
+  recordId   String
+  record     AttendanceRecord @relation(fields: [recordId], references: [id], onDelete: Cascade)
+  employeeId String
+  fromAt     DateTime
+  toAt       DateTime
+  note       String?
+  byAdminId  String?
+  createdAt  DateTime         @default(now())
+
+  @@index([recordId])
 }
 
 model AttendanceEvent {

@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Get, NotFoundException, Param, Post, Query, Res, UploadedFile, UseInterceptors, ForbiddenException } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, Get, NotFoundException, Param, Post, Query, Res, UploadedFile, UseInterceptors, ForbiddenException } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { Response } from 'express';
 import * as path from 'path';
@@ -99,7 +99,7 @@ export async function calendarFor(prisma: PrismaService, employeeId: string, mon
   const [y, m] = (month || new Date().toISOString().slice(0, 7)).split('-').map(Number);
   const from = new Date(Date.UTC(y, m - 1, 1)), to = new Date(Date.UTC(y, m, 0));
   const [records, holidays, leaves] = await Promise.all([
-    prisma.attendanceRecord.findMany({ where: { employeeId, date: { gte: from, lte: to } }, include: { events: { select: { type: true, at: true, verify: true, photo: { select: { id: true, deleted: true } } } } } }),
+    prisma.attendanceRecord.findMany({ where: { employeeId, date: { gte: from, lte: to } }, include: { events: { select: { type: true, at: true, verify: true, photo: { select: { id: true, deleted: true } } } }, adjustments: { select: { id: true, fromAt: true, toAt: true, note: true } } } }),
     prisma.holiday.findMany({ where: { date: { gte: from, lte: to } } }),
     prisma.leaveRequest.findMany({ where: { employeeId, status: 'APPROVED', fromDate: { lte: to }, toDate: { gte: from } }, include: { leaveType: true } }),
   ]);
@@ -177,6 +177,65 @@ export class AttendanceController {
     if (u.kind === 'admin' && u.officeIds && !u.officeIds.includes(p.event.employee.officeId || '')) throw new ForbiddenException();
     res.setHeader('Cache-Control', 'private, max-age=300');
     res.sendFile(path.join(UPLOAD_DIR, p.path));
+  }
+
+  private async scoped(u: Principal, employeeId: string) {
+    if (!(await this.prisma.employee.findFirst({ where: { id: employeeId, ...employeeScope(u) } }))) throw new NotFoundException();
+  }
+  private static STATUSES = ['PRESENT', 'HALF_DAY', 'ABSENT', 'WFH', 'LEAVE'];
+  private static okDate = (d: any) => typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d);
+
+  /** One day for the hourly view: events, admin-marked worked time, live numbers, shift. */
+  @Get('day/:employeeId')
+  async day(@User() u: Principal, @Param('employeeId') id: string, @Query('date') date: string) {
+    await this.scoped(u, id);
+    if (!AttendanceController.okDate(date)) throw new BadRequestException('Invalid date');
+    const e = await this.prisma.employee.findUniqueOrThrow({ where: { id }, include: { shift: true, office: true } });
+    const record = await this.prisma.attendanceRecord.findUnique({ where: { employeeId_date: { employeeId: id, date: dateOnly(date) } }, include: { events: { orderBy: { at: 'asc' }, select: { id: true, type: true, at: true, source: true, method: true, verify: true } }, adjustments: { orderBy: { fromAt: 'asc' } } } });
+    // When the phone reached / left the office area that day (before check-in), shown as a placeholder.
+    const presence = await this.prisma.presence.findUnique({ where: { employeeId_date: { employeeId: id, date: dateOnly(date) } }, select: { stage: true, arrivedAt: true, leftAt: true } });
+    return { date, record, presence, day: record ? await this.svc.dayNumbers(record) : null, shift: e.shift, timezone: e.office?.timezone || 'Asia/Kolkata' };
+  }
+
+  /** Set the status of one or more days (fullDay: PRESENT also counts the shift hours as worked). */
+  @Post('adjust')
+  async adjust(@User() u: Principal, @Body() b: { employeeId: string; dates: string[]; status: string; fullDay?: boolean; note?: string }) {
+    await this.scoped(u, b.employeeId);
+    if (!Array.isArray(b.dates) || !b.dates.length || b.dates.length > 62 || !b.dates.every(AttendanceController.okDate)) throw new BadRequestException('Choose the days');
+    if (!AttendanceController.STATUSES.includes(b.status)) throw new BadRequestException('Unknown status');
+    const r = await this.svc.adjustDays(u.id, b.employeeId, b.dates, b.status as any, { fullDay: !!b.fullDay, note: typeof b.note === 'string' ? b.note.slice(0, 300) : undefined });
+    await audit(this.prisma, u, 'attendance.adjust', b.employeeId, b);
+    return r;
+  }
+
+  /** Mark hours of a day as worked, e.g. ranges [{ from: '14:00', to: '15:00' }]. */
+  @Post('adjust/hours')
+  async adjustHours(@User() u: Principal, @Body() b: { employeeId: string; date: string; ranges: { from: string; to: string }[]; note?: string }) {
+    await this.scoped(u, b.employeeId);
+    if (!AttendanceController.okDate(b.date) || !Array.isArray(b.ranges)) throw new BadRequestException('Choose the hours');
+    const r = await this.svc.addWorkedTime(u.id, b.employeeId, b.date, b.ranges.slice(0, 48), typeof b.note === 'string' ? b.note.slice(0, 300) : undefined);
+    await audit(this.prisma, u, 'attendance.adjust_hours', b.employeeId, b);
+    return r;
+  }
+
+  @Delete('adjust/hours/:id')
+  async removeHours(@User() u: Principal, @Param('id') id: string) {
+    const a = await this.prisma.attendanceAdjustment.findUnique({ where: { id } });
+    if (!a) throw new NotFoundException();
+    await this.scoped(u, a.employeeId);
+    const r = await this.svc.removeWorkedTime(id);
+    await audit(this.prisma, u, 'attendance.adjust_remove', a.employeeId, { id });
+    return r;
+  }
+
+  /** Undo all admin changes of a day. */
+  @Post('adjust/reset')
+  async reset(@User() u: Principal, @Body() b: { employeeId: string; date: string }) {
+    await this.scoped(u, b.employeeId);
+    if (!AttendanceController.okDate(b.date)) throw new BadRequestException('Invalid date');
+    const r = await this.svc.resetDay(b.employeeId, b.date);
+    await audit(this.prisma, u, 'attendance.adjust_reset', b.employeeId, b);
+    return r;
   }
 
   /** Manual check-in/out by an admin (fallback). */

@@ -58,13 +58,31 @@ export class AttendanceService {
 
   /** Live numbers for an open (or closed) day: worked, break used / allowed, extra break, exits with times. */
   async dayNumbers(rec: { id: string; employeeId: string; date: Date; checkIn: Date | null; checkOut: Date | null; events?: { type: string; at: Date; source: string | null; method: string | null }[] }, now = new Date()) {
-    if (!rec.checkIn) return null;
+    const manual = await this.prisma.attendanceAdjustment.findMany({ where: { recordId: rec.id }, select: { fromAt: true, toAt: true } });
+    if (!rec.checkIn && !manual.length) return null;
     const [{ rules }, events, visits] = await Promise.all([
       loadRules(this.prisma, rec.employeeId),
       rec.events ? Promise.resolve(rec.events) : this.prisma.attendanceEvent.findMany({ where: { recordId: rec.id }, select: { type: true, at: true, source: true, method: true } }),
       this.prisma.clientVisit.findMany({ where: { employeeId: rec.employeeId, date: rec.date, status: 'APPROVED' } }),
     ]);
-    return computeDay(events, rec.checkIn, rec.checkOut || now, visits, rules);
+    return computeDay(events, rec.checkIn, rec.checkIn ? rec.checkOut || now : null, visits, rules, manual);
+  }
+
+  /**
+   * Recomputes a day's totals and status: events, approved visits, admin-marked worked time and the admin's status
+   * (statusOverride wins). An open day (checked in, not out) keeps its live status unless an admin set one.
+   */
+  async recompute(recordId: string) {
+    const r = await this.prisma.attendanceRecord.findUniqueOrThrow({ where: { id: recordId }, include: { events: { orderBy: { at: 'asc' } } } });
+    const d = await this.dayNumbers(r);
+    const data: any = {};
+    if (d) Object.assign(data, { workMinutes: d.workMinutes, breakMinutes: d.breakMinutes, visitMinutes: d.visitMinutes, extraMinutes: d.extraMinutes, overtimeMin: d.overtimeMin, extraBreakMinutes: d.extraBreakMinutes, exitCount: d.exitCount, exitMinutes: d.exitMinutes, shortHours: d.shortHours });
+    const open = !!r.checkIn && !r.checkOut;
+    if (r.statusOverride) data.status = r.statusOverride;
+    else if (d && !open) data.status = d.halfDay ? 'HALF_DAY' : r.lateMinutes > 0 ? 'LATE' : 'PRESENT';
+    if (d && !open && !r.checkIn && !r.statusOverride && d.workMinutes === 0) delete data.status;
+    if (data.status && data.status !== 'ABSENT' && r.leaveDeduct && r.status === 'ABSENT') data.leaveDeduct = null; // not absent any more: leave / LOP given back
+    return this.prisma.attendanceRecord.update({ where: { id: recordId }, data });
   }
 
   /** Records a check-in / check-out (and break) event. Idempotent on clientId. */
@@ -244,14 +262,83 @@ export class AttendanceService {
    * visit time is work. Exits shorter than the grace are ignored. Time back after check-out is extra hours.
    */
   async finalize(recordId: string, checkOut: Date) {
-    const r = await this.prisma.attendanceRecord.findUniqueOrThrow({ where: { id: recordId }, include: { events: { orderBy: { at: 'asc' } } } });
-    const d = (await this.dayNumbers({ ...r, checkOut }, checkOut))!;
-    let status: AttendanceStatus = r.lateMinutes > 0 ? 'LATE' : 'PRESENT';
-    if (d.halfDay) status = 'HALF_DAY';
-    return this.prisma.attendanceRecord.update({ where: { id: recordId }, data: {
-      checkOut, status, workMinutes: d.workMinutes, breakMinutes: d.breakMinutes, visitMinutes: d.visitMinutes, extraMinutes: d.extraMinutes, overtimeMin: d.overtimeMin,
-      extraBreakMinutes: d.extraBreakMinutes, exitCount: d.exitCount, exitMinutes: d.exitMinutes, shortHours: d.shortHours,
-    } });
+    await this.prisma.attendanceRecord.update({ where: { id: recordId }, data: { checkOut } });
+    return this.recompute(recordId);
+  }
+
+  // ---- Admin changes to a day (attendance calendar)
+
+  /** The record of a day for an admin change, created if missing (remembers how it was, for undo). */
+  private async recordForAdjust(employeeId: string, date: string) {
+    const e = await this.employee(employeeId);
+    const tz = e.office?.timezone || 'Asia/Kolkata';
+    if (date > localParts(new Date(), tz).date) throw new BadRequestException('Future days can not be changed');
+    const d = dateOnly(date);
+    const cur = await this.prisma.attendanceRecord.findUnique({ where: { employeeId_date: { employeeId, date: d } } });
+    if (cur) {
+      if (cur.origStatus == null && !cur.adminCreated) return this.prisma.attendanceRecord.update({ where: { id: cur.id }, data: { origStatus: cur.status, origLeaveDeduct: cur.leaveDeduct } });
+      return cur;
+    }
+    return this.prisma.attendanceRecord.create({ data: { employeeId, officeId: e.officeId, date: d, status: 'ABSENT', adminCreated: true } });
+  }
+
+  /**
+   * Sets the status of one or more days. PRESENT with fullDay also marks the shift hours as worked.
+   * ABSENT uses a leave when the month has one (or loss of pay), like an automatic absence.
+   */
+  async adjustDays(adminId: string, employeeId: string, dates: string[], status: AttendanceStatus, opts: { fullDay?: boolean; note?: string } = {}) {
+    const e = await this.employee(employeeId);
+    const tz = e.office?.timezone || 'Asia/Kolkata', sh = e.shift;
+    const out = [];
+    for (const date of [...new Set(dates)].sort()) {
+      const rec = await this.recordForAdjust(employeeId, date);
+      const data: any = { statusOverride: status, adjustNote: opts.note || null };
+      if (status === 'ABSENT') data.leaveDeduct = await this.leave.absenceDeduct(employeeId, dateOnly(date));
+      else if (rec.status === 'ABSENT' || rec.leaveDeduct) data.leaveDeduct = status === 'LEAVE' ? rec.leaveDeduct : null;
+      if (status === 'WFH') data.wfh = true;
+      await this.prisma.attendanceRecord.update({ where: { id: rec.id }, data });
+      if (opts.fullDay && (status === 'PRESENT' || status === 'WFH')) {
+        const start = sh ? hm(sh.startTime) : 9 * 60 + 30; let end = sh ? hm(sh.endTime) : 18 * 60 + 30; if (end <= start) end += 1440;
+        await this.prisma.attendanceAdjustment.create({ data: { recordId: rec.id, employeeId, fromAt: zonedTime(date, start, tz), toAt: zonedTime(date, end, tz), note: opts.note || 'Full day', byAdminId: adminId } });
+      }
+      out.push(await this.recompute(rec.id));
+    }
+    const label = ({ PRESENT: 'present', HALF_DAY: 'half day', ABSENT: 'absent', WFH: 'work from home', LEAVE: 'on leave' } as any)[status] || status.toLowerCase();
+    await this.notify.toEmployee(employeeId, 'attendance_adjusted', 'Attendance updated by your admin', `${dates.length === 1 ? dates[0] : `${dates.length} days (${dates.sort()[0]} to ${dates.sort().at(-1)})`} marked ${label}${opts.fullDay ? ' (full day)' : ''}.${opts.note ? ` Note: ${opts.note}` : ''}`);
+    return out;
+  }
+
+  /** Marks time ranges of a day (office-local "HH:mm") as worked. */
+  async addWorkedTime(adminId: string, employeeId: string, date: string, ranges: { from: string; to: string }[], note?: string) {
+    const e = await this.employee(employeeId);
+    const tz = e.office?.timezone || 'Asia/Kolkata';
+    const ok = (t: string) => /^\d{2}:\d{2}$/.test(t);
+    const list = ranges.filter(r => ok(r.from) && ok(r.to)).map(r => ({ a: hm(r.from), b: r.to === '00:00' ? 1440 : hm(r.to) })).filter(r => r.b > r.a);
+    if (!list.length) throw new BadRequestException('Choose the hours to mark as worked');
+    const rec = await this.recordForAdjust(employeeId, date);
+    for (const r of list) await this.prisma.attendanceAdjustment.create({ data: { recordId: rec.id, employeeId, fromAt: zonedTime(date, r.a, tz), toAt: zonedTime(date, r.b, tz), note: note || null, byAdminId: adminId } });
+    const upd = await this.recompute(rec.id);
+    const mins = list.reduce((t, r) => t + r.b - r.a, 0);
+    await this.notify.toEmployee(employeeId, 'attendance_adjusted', 'Attendance updated by your admin', `${Math.floor(mins / 60)}h ${mins % 60}m on ${date} marked as worked (${list.map(r => `${String(Math.floor(r.a / 60)).padStart(2, '0')}:${String(r.a % 60).padStart(2, '0')}-${String(Math.floor(r.b / 60) % 24).padStart(2, '0')}:${String(r.b % 60).padStart(2, '0')}`).join(', ')}).${note ? ` Note: ${note}` : ''}`);
+    return upd;
+  }
+
+  /** Removes one marked-as-worked range. */
+  async removeWorkedTime(id: string) {
+    const a = await this.prisma.attendanceAdjustment.findUnique({ where: { id } });
+    if (!a) throw new NotFoundException();
+    await this.prisma.attendanceAdjustment.delete({ where: { id } });
+    return this.recompute(a.recordId);
+  }
+
+  /** Undoes every admin change to a day: back to how it was (a record made by an admin is deleted). */
+  async resetDay(employeeId: string, date: string) {
+    const rec = await this.prisma.attendanceRecord.findUnique({ where: { employeeId_date: { employeeId, date: dateOnly(date) } } });
+    if (!rec) return { ok: true };
+    await this.prisma.attendanceAdjustment.deleteMany({ where: { recordId: rec.id } });
+    if (rec.adminCreated && !rec.checkIn) { await this.prisma.attendanceRecord.delete({ where: { id: rec.id } }); return { ok: true, deleted: true }; }
+    await this.prisma.attendanceRecord.update({ where: { id: rec.id }, data: { statusOverride: null, adjustNote: null, ...(rec.origStatus ? { status: rec.origStatus, leaveDeduct: rec.origLeaveDeduct } : {}), origStatus: null, origLeaveDeduct: null } });
+    return rec.checkIn ? this.recompute(rec.id) : this.prisma.attendanceRecord.findUnique({ where: { id: rec.id } });
   }
 
   /** A pending or approved client visit covering this moment. */

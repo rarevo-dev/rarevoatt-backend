@@ -63,18 +63,31 @@ export interface Exit { out: Date; back: Date | null; minutes: number; visit: bo
  * - Breaks: BREAK_START..BREAK_END. Those started by leaving the office area are exits; exits shorter than the
  *   grace are ignored. Time covered by an approved client visit is work, not break.
  * - Extra break = break beyond the allowance. Worked = span minus extra break (paid break) or minus all break.
+ * - `manual`: time an admin marked as worked. It is not break (even if the employee was out), and time outside
+ *   check-in..end (or a day without check-in) is added to worked time.
  */
-export function computeDay(events: DayEvent[], checkIn: Date, end: Date, visits: { fromAt: Date; toAt: Date }[], r: DayRules) {
+export function mergeRanges(list: { fromAt: Date; toAt: Date }[]): [number, number][] {
+  const r = list.map(x => [+x.fromAt, +x.toAt] as [number, number]).filter(([a, b]) => b > a).sort((a, b) => a[0] - b[0]);
+  const out: [number, number][] = [];
+  for (const [a, b] of r) { const l = out[out.length - 1]; if (l && a <= l[1]) l[1] = Math.max(l[1], b); else out.push([a, b]); }
+  return out;
+}
+const overlapMs = (a: number, b: number, ranges: [number, number][]) => ranges.reduce((t, [x, y]) => t + Math.max(0, Math.min(b, y) - Math.max(a, x)), 0);
+
+export function computeDay(events: DayEvent[], checkIn: Date | null, end: Date | null, visits: { fromAt: Date; toAt: Date }[], r: DayRules, manual: { fromAt: Date; toAt: Date }[] = []) {
+  const man = mergeRanges(manual);
+  const manualMs = man.reduce((t, [a, b]) => t + b - a, 0);
+  if (!checkIn || !end) checkIn = end = null;
   const sorted = [...events].sort((a, b) => +a.at - +b.at);
   const spans: { a: number; b: number; open: boolean; exit: boolean; visitStart: boolean }[] = [];
   let cur: DayEvent | null = null, xStart: number | null = null, extraMs = 0;
   for (const ev of sorted) {
     if (ev.type === 'BREAK_START' && !cur) cur = ev;
-    else if (ev.type === 'BREAK_END' && cur) { spans.push({ a: +cur.at, b: Math.min(+ev.at, +end), open: false, exit: cur.source === 'geofence', visitStart: cur.method === 'visit' }); cur = null; }
+    else if (ev.type === 'BREAK_END' && cur) { spans.push({ a: +cur.at, b: end ? Math.min(+ev.at, +end) : +ev.at, open: false, exit: cur.source === 'geofence', visitStart: cur.method === 'visit' }); cur = null; }
     else if (ev.type === 'EXTRA_IN' && xStart == null) xStart = +ev.at;
     else if (ev.type === 'EXTRA_OUT' && xStart != null) { extraMs += +ev.at - xStart; xStart = null; }
   }
-  if (cur) spans.push({ a: +cur.at, b: +end, open: true, exit: cur.source === 'geofence', visitStart: cur.method === 'visit' });
+  if (cur && end) spans.push({ a: +cur.at, b: +end, open: true, exit: cur.source === 'geofence', visitStart: cur.method === 'visit' });
   const grace = r.exitGraceMinutes * 60e3;
   let breakMs = 0, visitMs = 0, exitMs = 0;
   const exits: Exit[] = [];
@@ -84,14 +97,16 @@ export function computeDay(events: DayEvent[], checkIn: Date, end: Date, visits:
     let v = 0;
     for (const x of visits) v += Math.max(0, Math.min(s.b, +x.toAt) - Math.max(s.a, +x.fromAt));
     v = Math.min(v, s.b - s.a);
-    breakMs += s.b - s.a - v; visitMs += v;
+    const mo = overlapMs(s.a, s.b, man); // marked as worked by an admin
+    breakMs += Math.max(0, s.b - s.a - v - mo); visitMs += v;
     if (s.exit) { exitMs += s.b - s.a; exits.push({ out: new Date(s.a), back: s.open ? null : new Date(s.b), minutes: Math.round((s.b - s.a) / 60000), visit: s.visitStart || v > 0 }); }
   }
   const min = (ms: number) => Math.round(ms / 60000);
   const breakMinutes = min(breakMs), visitMinutes = min(visitMs), extraMinutes = min(extraMs);
   const extraBreakMinutes = Math.max(0, breakMinutes - r.breakMinutes);
-  const span = Math.max(0, min(+end - +checkIn));
-  const workMinutes = Math.max(0, span - (r.breakPaid ? extraBreakMinutes : breakMinutes));
+  const span = checkIn && end ? Math.max(0, min(+end - +checkIn)) : 0;
+  const manualOutside = checkIn && end ? manualMs - overlapMs(+checkIn, +end, man) : manualMs;
+  const workMinutes = Math.max(0, span - (r.breakPaid ? extraBreakMinutes : breakMinutes) + min(manualOutside));
   const halfDay = workMinutes < r.halfDayMinutes;
   return {
     workMinutes, breakMinutes, visitMinutes, extraMinutes, extraBreakMinutes,
@@ -99,7 +114,7 @@ export function computeDay(events: DayEvent[], checkIn: Date, end: Date, visits:
     exitCount: exits.length, exitMinutes: min(exitMs), exits,
     overtimeMin: Math.max(0, workMinutes - r.overtimeAfterMin) + extraMinutes,
     halfDay, shortHours: !halfDay && workMinutes < r.minWorkMinutes,
-    targetMinutes: r.minWorkMinutes, outNow: spans.some(s => s.open && s.exit),
+    targetMinutes: r.minWorkMinutes, outNow: spans.some(s => s.open && s.exit), manualMinutes: min(manualMs),
   };
 }
 export type DayNumbers = ReturnType<typeof computeDay>;

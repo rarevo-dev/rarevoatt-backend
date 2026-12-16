@@ -32,6 +32,15 @@ assert.equal(d.breakLeft, 20); assert.equal(d.workMinutes, 190);
 d = computeDay([{ type: 'EXTRA_IN', at: t('19:00') }, { type: 'EXTRA_OUT', at: t('20:00') }], t('09:30'), t('12:30'), [], R);
 assert.equal(d.halfDay, true); assert.equal(d.overtimeMin, 60);
 
+// Admin marks time as worked: an hour while out of the office is not break; time outside check-in..out is added.
+const M = (a: string, b: string) => ({ fromAt: t(a), toAt: t(b) });
+d = computeDay(exit('13:00', '14:00'), t('09:30'), t('18:30'), [], { ...R, breakPaid: false }, [M('13:00', '14:00')]);
+assert.equal(d.breakMinutes, 0); assert.equal(d.workMinutes, 540); assert.equal(d.exitCount, 1);
+d = computeDay([], t('18:13'), t('18:17'), [], R, [M('09:30', '18:30')]);   // 4 min worked, admin marks the full shift
+assert.equal(d.workMinutes, 540); assert.equal(d.halfDay, false);
+d = computeDay([], null, null, [], R, [M('10:00', '11:00'), M('10:30', '12:00')]); // no check-in, overlapping ranges
+assert.equal(d.workMinutes, 120); assert.equal(d.manualMinutes, 120); assert.equal(d.halfDay, true);
+
 // Rules: shift -> company -> employee override.
 const shift = { breakMinutes: 45, breakPaid: false, maxExitMinutes: 20, maxExitsPerDay: 3, exitDelayMinutes: 10, minWorkMinutes: 480, halfDayMinutes: 240, overtimeAfterMin: 540 };
 let r = resolveRules(shift, { wfhMonthlyLimit: 4 }, { breakMinutes: 90, maxExitsPerDay: null });
