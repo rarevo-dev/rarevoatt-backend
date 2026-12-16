@@ -56,7 +56,7 @@ export async function loadRules(prisma: Pick<PrismaClient, 'employee' | 'setting
 }
 
 export interface DayEvent { type: string; at: Date; source?: string | null; method?: string | null }
-export interface Exit { out: Date; back: Date | null; minutes: number; visit: boolean }
+export interface Exit { out: Date; back: Date | null; minutes: number; visit: boolean; visitMinutes?: number }
 
 /**
  * One day's numbers from its events, up to `end` (check-out time, or now while the day is open).
@@ -91,6 +91,9 @@ export function computeDay(events: DayEvent[], checkIn: Date | null, end: Date |
   const grace = r.exitGraceMinutes * 60e3;
   let breakMs = 0, visitMs = 0, exitMs = 0;
   const exits: Exit[] = [];
+  // Coloured day bar: time away from work, split into approved client visit and break.
+  const segments: { from: Date; to: Date; kind: 'visit' | 'break' }[] = [];
+  const vr = mergeRanges(visits);
   for (const s of spans) {
     if (s.b <= s.a) continue;
     if (s.exit && !s.open && s.b - s.a < grace) continue; // a short step outside the area
@@ -99,7 +102,16 @@ export function computeDay(events: DayEvent[], checkIn: Date | null, end: Date |
     v = Math.min(v, s.b - s.a);
     const mo = overlapMs(s.a, s.b, man); // marked as worked by an admin
     breakMs += Math.max(0, s.b - s.a - v - mo); visitMs += v;
-    if (s.exit) { exitMs += s.b - s.a; exits.push({ out: new Date(s.a), back: s.open ? null : new Date(s.b), minutes: Math.round((s.b - s.a) / 60000), visit: s.visitStart || v > 0 }); }
+    let t = s.a;
+    for (const [x, y] of vr) {
+      const a = Math.max(s.a, x), b = Math.min(s.b, y);
+      if (b <= a) continue;
+      if (a > t) segments.push({ from: new Date(t), to: new Date(a), kind: 'break' });
+      segments.push({ from: new Date(a), to: new Date(b), kind: 'visit' });
+      t = b;
+    }
+    if (s.b > t) segments.push({ from: new Date(t), to: new Date(s.b), kind: 'break' });
+    if (s.exit) { exitMs += s.b - s.a; exits.push({ out: new Date(s.a), back: s.open ? null : new Date(s.b), minutes: Math.round((s.b - s.a) / 60000), visit: s.visitStart || v > 0, visitMinutes: Math.round(v / 60000) }); }
   }
   const min = (ms: number) => Math.round(ms / 60000);
   const breakMinutes = min(breakMs), visitMinutes = min(visitMs), extraMinutes = min(extraMs);
@@ -111,7 +123,7 @@ export function computeDay(events: DayEvent[], checkIn: Date | null, end: Date |
   return {
     workMinutes, breakMinutes, visitMinutes, extraMinutes, extraBreakMinutes,
     breakAllowed: r.breakMinutes, breakLeft: Math.max(0, r.breakMinutes - breakMinutes), breakPaid: r.breakPaid,
-    exitCount: exits.length, exitMinutes: min(exitMs), exits,
+    exitCount: exits.length, exitMinutes: min(exitMs), exits, segments,
     overtimeMin: Math.max(0, workMinutes - r.overtimeAfterMin) + extraMinutes,
     halfDay, shortHours: !halfDay && workMinutes < r.minWorkMinutes,
     targetMinutes: r.minWorkMinutes, outNow: spans.some(s => s.open && s.exit), manualMinutes: min(manualMs),

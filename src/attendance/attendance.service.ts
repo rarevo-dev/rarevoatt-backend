@@ -654,7 +654,7 @@ export class AttendanceService {
     if (!(after >= 0)) return 0;
     const open = await this.prisma.attendanceRecord.findMany({
       where: { checkIn: { not: null }, checkOut: null },
-      include: { events: { orderBy: { at: 'desc' }, take: 1 }, employee: { include: { shift: true, office: true } } },
+      include: { events: { orderBy: { at: 'desc' }, take: 30 }, employee: { include: { shift: true, office: true } } },
     });
     let closed = 0;
     for (const r of open) {
@@ -665,12 +665,23 @@ export class AttendanceService {
       const shiftEnd = zonedTime(r.date.toISOString().slice(0, 10), end, tz);
       if (+now < +shiftEnd + after * 60e3) continue;
       const last = r.events[0]?.at;
-      const at = last && +last > +shiftEnd ? last : shiftEnd;
+      let at = last && +last > +shiftEnd ? last : shiftEnd;
+      // Left the office during the shift and never came back: the time they left is the check-out time.
+      // If an approved client visit covered that time, the visit counts as work until it ends (at most the shift end).
+      const lastBreak = r.events.find(x => x.type === 'BREAK_START' || x.type === 'BREAK_END');
+      let leftAt: Date | null = null;
+      if (lastBreak?.type === 'BREAK_START' && lastBreak.source === 'geofence' && +lastBreak.at < +shiftEnd) {
+        const visit = await this.prisma.clientVisit.findFirst({ where: { employeeId: r.employeeId, status: 'APPROVED', fromAt: { lte: shiftEnd }, toAt: { gt: lastBreak.at } }, orderBy: { toAt: 'desc' } });
+        leftAt = lastBreak.at;
+        at = visit ? new Date(Math.min(+visit.toAt, +shiftEnd)) : lastBreak.at;
+      }
       await this.prisma.attendanceEvent.create({ data: { recordId: r.id, employeeId: r.employeeId, type: 'CHECK_OUT', at, verify: VerifyStatus.MANUAL, source: 'system', method: 'auto' } });
       const rec = await this.finalize(r.id, at);
       const time = new Intl.DateTimeFormat('en-IN', { timeZone: tz, hour: '2-digit', minute: '2-digit' }).format(at);
-      await this.notify.toEmployee(r.employeeId, 'auto_checkout', 'Checked out automatically', `You did not check out. Your day was closed at ${time}.`);
-      await this.notify.toAdmins('auto_checkout', `${r.employee.name} was checked out automatically`, `${r.employee.employeeCode} did not check out; closed at ${time}.`);
+      const left = leftAt ? new Intl.DateTimeFormat('en-IN', { timeZone: tz, hour: '2-digit', minute: '2-digit' }).format(leftAt) : null;
+      const why = left ? (+at === +leftAt! ? `You left the office at ${left} and did not come back.` : `You left at ${left} for an approved client visit.`) : 'You did not check out.';
+      await this.notify.toEmployee(r.employeeId, 'auto_checkout', 'Checked out automatically', `${why} Your day was closed at ${time}.`);
+      await this.notify.toAdmins('auto_checkout', `${r.employee.name} was checked out automatically`, `${r.employee.employeeCode} ${left ? `left at ${left} and did not come back` : 'did not check out'}; closed at ${time}.`);
       this.notify.emitAdmins('attendance', { employeeId: r.employeeId, type: 'CHECK_OUT', at, record: rec });
       closed++;
     }
