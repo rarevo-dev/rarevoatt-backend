@@ -695,14 +695,16 @@ export class AttendanceService {
       // If an approved client visit covered that time, the visit counts as work until it ends (at most the shift end).
       const lastBreak = r.events.find(x => x.type === 'BREAK_START' || x.type === 'BREAK_END');
       let leftAt: Date | null = null;
-      // Android, still in the office after the shift: keep working (the extra time counts) until they leave or midnight.
-      // The phone reports leaving, which checks them out. The web app (iPhone) can't, so it closes at the shift end.
+      // At the shift end: an Android phone whose last report says it is in the office (GPS or office WiFi) keeps
+      // working (the extra time counts) until it reports leaving, which checks them out, or midnight. The phone only
+      // reports when it enters or leaves, so its last report is what counts. Not detected in the office (left, or no
+      // location / WiFi report) = checked out automatically. The web app (iPhone) always closes at the shift end.
       const stillOpenExit = lastBreak?.type === 'BREAK_START' && lastBreak.source === 'geofence';
       if (!stillOpenExit) {
         const p = await this.prisma.presence.findUnique({ where: { employeeId_date: { employeeId: r.employeeId, date: r.date } } });
         const android = await this.prisma.deviceRegistration.count({ where: { employeeId: r.employeeId, active: true, platform: { not: 'WEB' } } });
         const sameDay = localParts(now, tz).date === r.date.toISOString().slice(0, 10);
-        if (android && p?.zoneInside && p.zoneAt && +now - +p.zoneAt < 45 * 60e3 && sameDay) continue;
+        if (android && p?.zoneInside === true && sameDay) continue;
         if (android && p?.zoneInside && p.zoneAt && +p.zoneAt > +at) at = p.zoneAt; // last seen in the office
       }
       if (lastBreak?.type === 'BREAK_START' && lastBreak.source === 'geofence' && +lastBreak.at < +shiftEnd) {
