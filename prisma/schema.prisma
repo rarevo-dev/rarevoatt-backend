@@ -68,6 +68,9 @@ model Admin {
   customRoleId String?
   customRole   CustomRole?   @relation(fields: [customRoleId], references: [id], onDelete: SetNull)
   sessions     AdminSession[]
+  /// The employee this admin login belongs to (an employee given access to the admin site with a role).
+  employeeId   String?       @unique
+  employee     Employee?     @relation(fields: [employeeId], references: [id], onDelete: SetNull)
   createdAt    DateTime      @default(now())
 }
 
@@ -135,6 +138,7 @@ model Employee {
   /// Per-employee attendance rules; a missing key uses the shift / company value (see attendance/rules.ts).
   /// { breakMinutes?, breakPaid?, maxExitMinutes?, maxExitsPerDay?, wfhMonthlyLimit? }
   attendanceRules Json?
+  adminAccount  Admin?               // admin-site login with a role, if given
   /// Special access: check in / out from anywhere (no office area or WiFi), with fingerprint / face / selfie.
   anywhereAccess Boolean            @default(false)
   joinedAt      DateTime             @default(now())

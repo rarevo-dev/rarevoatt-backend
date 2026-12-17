@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Delete, Get, NotFoundException, Param, Patch, Put, Post, Query } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, ForbiddenException, Get, NotFoundException, Param, Patch, Put, Post, Query } from '@nestjs/common';
 import * as bcrypt from 'bcryptjs';
 import { randomInt } from 'crypto';
 import { PrismaService } from '../common/prisma.service';
@@ -30,7 +30,7 @@ export class EmployeesController {
     if (q.officeId) where.officeId = q.officeId;
     if (q.active) where.active = q.active === 'true';
     const [field, dir] = (q.sort || 'createdAt:desc').split(':');
-    return this.prisma.employee.findMany({ where, orderBy: { [field]: dir === 'asc' ? 'asc' : 'desc' }, include: { department: true, office: { select: { id: true, name: true } }, shift: { select: { id: true, name: true } }, devices: { where: { active: true }, select: { model: true, os: true, platform: true, lastSeen: true } } } });
+    return this.prisma.employee.findMany({ where, orderBy: { [field]: dir === 'asc' ? 'asc' : 'desc' }, include: { department: true, office: { select: { id: true, name: true } }, shift: { select: { id: true, name: true } }, devices: { where: { active: true }, select: { model: true, os: true, platform: true, lastSeen: true } }, adminAccount: { select: { id: true, active: true, role: true, customRole: { select: { name: true } } } } } });
   }
 
   /** Employee dashboard: attendance counts for a month or whole year, with leave and loss of pay from the leave engine. */
@@ -119,6 +119,63 @@ export class EmployeesController {
    * Attendance role for several employees: OFFICE (office area or office WiFi needed) or ANYWHERE
    * (no location needed; reminded to check in at shift start and to check out at shift end).
    */
+  private superOnly(u: Principal) { if (u.kind !== 'admin' || u.role !== 'SUPER_ADMIN') throw new ForbiddenException('Only a super admin can give admin access'); }
+
+  /** The employee's admin-site login (role, logged-in devices) and the roles that can be given. */
+  @Get(':id/admin-access')
+  async adminAccess(@User() u: Principal, @Param('id') id: string) {
+    this.superOnly(u);
+    await this.get(u, id);
+    const [admin, roles] = await Promise.all([
+      this.prisma.admin.findUnique({ where: { employeeId: id }, select: { id: true, email: true, active: true, role: true, customRoleId: true, customRole: { select: { name: true } }, createdAt: true,
+        sessions: { where: { endedAt: null, expiresAt: { gt: new Date() } }, orderBy: { lastSeen: 'desc' }, select: { id: true, device: true, ip: true, createdAt: true, lastSeen: true } } } }),
+      this.prisma.customRole.findMany({ orderBy: { name: 'asc' }, select: { id: true, name: true } }),
+    ]);
+    const lastLogin = admin ? await this.prisma.adminSession.findFirst({ where: { adminId: admin.id }, orderBy: { createdAt: 'desc' }, select: { createdAt: true, device: true } }) : null;
+    return { admin, lastLogin, roles };
+  }
+
+  /**
+   * Gives, changes or removes the employee's admin-site access. access: 'NONE' | 'ADMIN' | 'HR' | a custom role id.
+   * First time (or resetPassword): a login with the employee's email and a temporary password, shown once.
+   */
+  @Put(':id/admin-access')
+  async setAdminAccess(@User() u: Principal, @Param('id') id: string, @Body() b: { access: string; resetPassword?: boolean }) {
+    this.superOnly(u);
+    const e = await this.get(u, id);
+    const cur = await this.prisma.admin.findUnique({ where: { employeeId: id } });
+    if (b.access === 'NONE') {
+      if (cur) {
+        await this.prisma.admin.update({ where: { id: cur.id }, data: { active: false } });
+        await this.prisma.adminSession.updateMany({ where: { adminId: cur.id, endedAt: null }, data: { endedAt: new Date(), endReason: 'Admin access removed' } });
+      }
+      await audit(this.prisma, u, 'employee.admin_access', id, { access: 'NONE' });
+      return { ok: true };
+    }
+    const custom = !['ADMIN', 'HR'].includes(b.access) ? await this.prisma.customRole.findUnique({ where: { id: b.access } }) : null;
+    if (!['ADMIN', 'HR'].includes(b.access) && !custom) throw new BadRequestException('Unknown role');
+    const roleData = { role: (custom ? 'ADMIN' : b.access) as any, customRoleId: custom?.id ?? null, active: true, name: e.name };
+    let password: string | undefined;
+    let admin = cur;
+    if (!admin) {
+      const email = (e.email || '').trim().toLowerCase();
+      if (!email) throw new BadRequestException('Add an email to this employee first; it is their admin login');
+      const other = await this.prisma.admin.findUnique({ where: { email } });
+      if (other?.employeeId && other.employeeId !== id) throw new BadRequestException('This email is already used by another admin login');
+      if (other?.role === 'SUPER_ADMIN') throw new BadRequestException('This email belongs to a super admin');
+      password = tempPassword();
+      admin = other
+        ? await this.prisma.admin.update({ where: { id: other.id }, data: { ...roleData, employeeId: id, passwordHash: await bcrypt.hash(password, 12) } })
+        : await this.prisma.admin.create({ data: { ...roleData, email, employeeId: id, passwordHash: await bcrypt.hash(password, 12) } });
+    } else {
+      if (b.resetPassword) password = tempPassword();
+      admin = await this.prisma.admin.update({ where: { id: admin.id }, data: { ...roleData, ...(password ? { passwordHash: await bcrypt.hash(password, 12) } : {}) } });
+      if (password) await this.prisma.adminSession.updateMany({ where: { adminId: admin.id, endedAt: null }, data: { endedAt: new Date(), endReason: 'Password reset' } });
+    }
+    await audit(this.prisma, u, 'employee.admin_access', id, { access: b.access, resetPassword: !!b.resetPassword });
+    return { ok: true, email: admin.email, role: custom?.name || b.access, temporaryPassword: password };
+  }
+
   @Post('bulk-role')
   async bulkRole(@User() u: Principal, @Body() b: { ids: string[]; role: 'OFFICE' | 'ANYWHERE' }) {
     if (!Array.isArray(b?.ids) || !b.ids.length || !['OFFICE', 'ANYWHERE'].includes(b.role)) throw new BadRequestException('Choose employees and a role');
