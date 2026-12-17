@@ -64,17 +64,86 @@ export class LeaveController {
   async savePolicy(@User() u: Principal, @Body() b: any) {
     const p = { ...(await this.leave.globalPolicy()), ...cleanPolicy(b) };
     await this.prisma.setting.upsert({ where: { key: 'leavePolicy' }, create: { key: 'leavePolicy', value: p as any }, update: { value: p as any } });
+    await this.prisma.leavePolicy.update({ where: { id: (await this.leave.defaultPolicyRow()).id }, data: p });
     if (typeof b?.absentUsesLeave === 'boolean') await this.prisma.setting.upsert({ where: { key: 'absentUsesLeave' }, create: { key: 'absentUsesLeave', value: b.absentUsesLeave }, update: { value: b.absentUsesLeave } });
     await audit(this.prisma, u, 'leave.policy_update', undefined, b);
     return this.policy();
+  }
+
+  // ---- Named leave policies
+
+  /** Every named policy with how many employees follow it (employees without one follow the default). */
+  @Kind('admin') @Get('policies')
+  async policies() {
+    const def = await this.leave.defaultPolicyRow();
+    const [rows, none] = await Promise.all([
+      this.prisma.leavePolicy.findMany({ orderBy: [{ isDefault: 'desc' }, { name: 'asc' }], include: { _count: { select: { employees: true } } } }),
+      this.prisma.employee.count({ where: { leavePolicyId: null } }),
+    ]);
+    return rows.map(({ _count, ...r }) => ({ ...r, monthlyAccrual: Math.round((r.monthly ?? r.yearly / 12) * 100) / 100, employees: _count.employees + (r.id === def.id ? none : 0) }));
+  }
+
+  private policyData(b: any, partial: boolean) {
+    const data: any = { ...cleanPolicy(b) };
+    if (typeof b?.name === 'string') {
+      const name = b.name.trim();
+      if (!name || name.length > 60) throw new BadRequestException('Give the policy a name (up to 60 characters)');
+      data.name = name;
+    } else if (!partial) throw new BadRequestException('Give the policy a name');
+    return data;
+  }
+
+  @Kind('admin') @Post('policies')
+  async addPolicy(@User() u: Principal, @Body() b: any) {
+    const data = this.policyData(b, false);
+    if (await this.prisma.leavePolicy.findUnique({ where: { name: data.name } })) throw new BadRequestException('A policy with this name already exists');
+    await this.leave.defaultPolicyRow();
+    const r = await this.prisma.leavePolicy.create({ data });
+    await audit(this.prisma, u, 'leave.policy_create', undefined, r);
+    return r;
+  }
+
+  /** Edit or rename a policy; `isDefault: true` makes it the default. Changes apply to every employee on it. */
+  @Kind('admin') @Patch('policies/:id')
+  async updatePolicy(@User() u: Principal, @Param('id') id: string, @Body() b: any) {
+    const data = this.policyData(b, true);
+    if (data.name && (await this.prisma.leavePolicy.findFirst({ where: { name: data.name, id: { not: id } } }))) throw new BadRequestException('A policy with this name already exists');
+    if (b?.isDefault === true) await this.prisma.leavePolicy.updateMany({ where: { isDefault: true, id: { not: id } }, data: { isDefault: false } });
+    const r = await this.prisma.leavePolicy.update({ where: { id }, data: { ...data, ...(b?.isDefault === true ? { isDefault: true } : {}) } }).catch(() => { throw new NotFoundException(); });
+    await audit(this.prisma, u, 'leave.policy_edit', undefined, { id, ...b });
+    return r;
+  }
+
+  /** Delete a policy (not the default): its employees move to the default policy. */
+  @Kind('admin') @Delete('policies/:id')
+  async deletePolicy(@User() u: Principal, @Param('id') id: string) {
+    const r = await this.prisma.leavePolicy.findUnique({ where: { id } });
+    if (!r) throw new NotFoundException();
+    if (r.isDefault) throw new BadRequestException('Make another policy the default first');
+    await this.prisma.employee.updateMany({ where: { leavePolicyId: id }, data: { leavePolicyId: null } });
+    await this.prisma.leavePolicy.delete({ where: { id } });
+    await audit(this.prisma, u, 'leave.policy_delete', undefined, { id, name: r.name });
+    return { ok: true };
+  }
+
+  /** Put employees on a policy (null policy = the default). */
+  @Kind('admin') @Post('policies/assign')
+  async assignPolicy(@User() u: Principal, @Body() b: { policyId: string | null; employeeIds: string[] }) {
+    if (!Array.isArray(b?.employeeIds) || !b.employeeIds.length) throw new BadRequestException('Choose employees');
+    if (b.policyId && !(await this.prisma.leavePolicy.findUnique({ where: { id: b.policyId } }))) throw new NotFoundException();
+    const def = await this.leave.defaultPolicyRow();
+    const policyId = b.policyId && b.policyId !== def.id ? b.policyId : null;
+    const res = await this.prisma.employee.updateMany({ where: { id: { in: b.employeeIds }, ...employeeScope(u) }, data: { leavePolicyId: policyId } });
+    await audit(this.prisma, u, 'leave.policy_assign', undefined, b);
+    return { updated: res.count };
   }
 
   /** One employee's policy: company values, their own changes (override) and the result. */
   @Kind('admin') @Get('policy/:employeeId')
   async employeePolicy(@User() u: Principal, @Param('employeeId') id: string) {
     await this.scoped(u, id);
-    const { global, override, effective } = await this.leave.policyFor(id);
-    return { global, override, effective };
+    const { global, override, effective, policyId, policyName, assigned } = await this.leave.policyFor(id);
+    return { global, override, effective, policyId, policyName, assigned };
   }
 
   /** Sets this employee's own values. Keys left out use the company policy; an empty body resets everything. */
@@ -325,5 +394,8 @@ export class LeaveController {
     return this.prisma.holiday.findMany({ where: { date: { gte: new Date(Date.UTC(y, 0, 1)), lte: new Date(Date.UTC(y, 11, 31)) } }, orderBy: { date: 'asc' } });
   }
   @Kind('admin') @Post('holidays') addHoliday(@Body() b: { name: string; date: string }) { return this.prisma.holiday.create({ data: { name: b.name, date: dateOnly(b.date) } }); }
+  @Kind('admin') @Patch('holidays/:id') editHoliday(@Body() b: { name?: string; date?: string }, @Param('id') id: string) {
+    return this.prisma.holiday.update({ where: { id }, data: { ...(b.name ? { name: b.name } : {}), ...(b.date ? { date: dateOnly(b.date) } : {}) } });
+  }
   @Kind('admin') @Delete('holidays/:id') delHoliday(@Param('id') id: string) { return this.prisma.holiday.delete({ where: { id } }); }
 }

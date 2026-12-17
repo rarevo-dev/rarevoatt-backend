@@ -132,7 +132,7 @@ export class AttendanceController {
         office: { select: { name: true } }, department: { select: { id: true, name: true } },
         shift: { select: { startTime: true, endTime: true, minWorkMinutes: true, weeklyOffDays: true, verifyMethod: true, breakMinutes: true } },
         records: { where: { date: today }, include: { events: { orderBy: { at: 'asc' }, select: { id: true, type: true, at: true, verify: true, distanceM: true, method: true, source: true, arrivedAt: true, offline: true, receivedAt: true, wifi: true, photo: { select: { id: true, deleted: true } } } } } },
-        presences: { where: { date: today }, select: { stage: true, method: true, arrivedAt: true, stageAt: true, leftAt: true, distanceM: true, offline: true } },
+        presences: { where: { date: today }, select: { stage: true, method: true, arrivedAt: true, stageAt: true, leftAt: true, distanceM: true, offline: true, zoneAt: true, zoneInside: true } },
       },
       orderBy: { name: 'asc' },
     });
@@ -248,6 +248,30 @@ export class AttendanceController {
     const r = await this.svc.resetDay(b.employeeId, b.date);
     await audit(this.prisma, u, 'attendance.adjust_reset', b.employeeId, b);
     return r;
+  }
+
+  /** Running additional hours of an employee's record: start and the last time the phone was seen in the office. */
+  @Get('extra/:recordId')
+  async extra(@User() u: Principal, @Param('recordId') id: string) {
+    const r = await this.prisma.attendanceRecord.findFirst({ where: { id, employee: employeeScope(u) } });
+    if (!r) throw new NotFoundException();
+    const x = await this.svc.openExtra(id);
+    return x ? { start: x.start, lastInside: x.lastInside, leftAt: x.leftAt } : null;
+  }
+
+  /** Admin stops running additional hours: counted up to `at` (default: last seen in the office), or not at all. */
+  @Post('extra/:recordId/stop')
+  async stopExtra(@User() u: Principal, @Param('recordId') id: string, @Body() b: { at?: string; count?: boolean }) {
+    const r = await this.prisma.attendanceRecord.findFirst({ where: { id, employee: employeeScope(u) } });
+    if (!r) throw new NotFoundException();
+    const x = await this.svc.openExtra(id);
+    if (!x) throw new BadRequestException('Additional hours are not running');
+    let at = b.count === false ? x.start : b.at ? new Date(b.at) : x.lastInside;
+    if (isNaN(+at)) throw new BadRequestException('Invalid time');
+    if (+at > Date.now()) at = new Date();
+    const res = await this.svc.closeExtra(id, at, b.count === false ? 'admin_not_counted' : 'admin');
+    await audit(this.prisma, u, 'attendance.extra_stop', r.employeeId, { recordId: id, at: res.at, count: b.count !== false });
+    return res.rec;
   }
 
   /** Manual check-in/out by an admin (fallback). */

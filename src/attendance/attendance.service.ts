@@ -167,6 +167,19 @@ export class AttendanceService {
 
     let record = await this.prisma.attendanceRecord.findUnique({ where: { employeeId_date: { employeeId, date } } });
     if (inp.type === 'CHECK_IN') {
+      if (record?.checkIn && record.verifyStatus === VerifyStatus.UNVERIFIED) {
+        // Checked in automatically on arrival, confirmed now: the check-in time stays the arrival time.
+        if (verify !== VerifyStatus.VERIFIED) throw new BadRequestException('Confirm with fingerprint, face or selfie to verify your check-in');
+        const ev = await this.prisma.attendanceEvent.findFirst({ where: { recordId: record.id, type: 'CHECK_IN' }, orderBy: { at: 'asc' } });
+        if (ev) {
+          await this.prisma.attendanceEvent.update({ where: { id: ev.id }, data: { verify, method: inp.method, receivedAt: new Date() } });
+          if (inp.photo) await this.savePhoto(ev.id, inp.photo);
+        }
+        record = await this.prisma.attendanceRecord.update({ where: { id: record.id }, data: { verifyStatus: verify } });
+        this.notify.emitAdmins('attendance', { employeeId, employeeCode: e.employeeCode, name: e.name, type: 'CHECK_IN', at: record.checkIn, record });
+        await this.notify.toAdmins('checkin_verified', `${e.name} verified their check-in`, `${e.employeeCode} confirmed the automatic check-in${inp.photo ? ' with a selfie' : ''}.`);
+        return { record, event: ev };
+      }
       if (record?.checkIn) throw new ConflictException('Already checked in today');
       const start = shift ? hm(shift.startTime) : 9 * 60 + 30;
       const lateBy = local.minutes - (start + (shift?.graceMinutes ?? 10));
@@ -504,16 +517,47 @@ export class AttendanceService {
     return { configured, match, anywhere: e.anywhereAccess };
   }
 
+  /** Minutes without a GPS / office WiFi report after which the phone counts as gone (setting, default 30). */
+  async gpsStaleMinutes() {
+    const n = Number(await this.leave.setting('extraHoursGpsMinutes', 30));
+    return n > 0 ? n : 30;
+  }
+
   /**
-   * Every 5 min, additional hours that are still running:
-   * - Android: count while the phone is in the office; leaving ends them at once (zone()). If the phone goes silent,
-   *   they stop at the end time (setting extraHoursEndTime, default 20:00).
-   * - Web app (iPhone): count only if the employee stops them; not stopped by extraHoursEndTime (default 20:00) = 0 counted.
-   * Stopping outside the office counts only up to the time they left (punch()).
+   * Additional hours of a record that are still running: when they started and the last time the phone was seen in
+   * the office (GPS or office WiFi, never before the start). Null when none are running.
+   */
+  async openExtra(recordId: string) {
+    const rec = await this.prisma.attendanceRecord.findUnique({ where: { id: recordId }, include: { events: { where: { type: { in: ['EXTRA_IN', 'EXTRA_OUT'] } }, orderBy: { at: 'desc' }, take: 1 } } });
+    if (!rec || rec.events[0]?.type !== 'EXTRA_IN') return null;
+    const start = rec.events[0].at;
+    const p = await this.prisma.presence.findUnique({ where: { employeeId_date: { employeeId: rec.employeeId, date: rec.date } } });
+    const seen = p?.zoneAt && +p.zoneAt >= +start ? p.zoneAt : null;
+    return { rec, start, lastInside: p?.zoneInside !== false && seen ? seen : start, leftAt: p?.zoneInside === false && seen ? seen : null };
+  }
+
+  /** Ends running additional hours at `at` (never before they started) with an EXTRA_OUT event and recomputes the day. */
+  async closeExtra(recordId: string, at: Date, method: string) {
+    const x = await this.openExtra(recordId);
+    if (!x) throw new ConflictException('Additional hours are not running');
+    const end = new Date(Math.max(+x.start, +at));
+    await this.prisma.attendanceEvent.create({ data: { recordId, employeeId: x.rec.employeeId, type: 'EXTRA_OUT', at: end, verify: VerifyStatus.MANUAL, source: 'system', method } });
+    const rec = await this.finalize(recordId, x.rec.checkOut!);
+    this.notify.emitAdmins('attendance', { employeeId: x.rec.employeeId, type: 'EXTRA_OUT', at: end, record: rec });
+    return { rec, at: end };
+  }
+
+  /**
+   * Every 5 min, additional hours that are still running (Android and web app alike):
+   * - the phone reported leaving: they end at the time it left;
+   * - no GPS / office WiFi report for `extraHoursGpsMinutes` (default 30): they end at the last report from the
+   *   office (only the time the phone confirmed counts);
+   * - the end time (setting extraHoursEndTime, default 20:00) or the next day: they end there at the latest.
    */
   @Cron('*/5 * * * *')
   async endExtraHours(now = new Date()) {
     const endAt = hm(String(await this.leave.setting<any>('extraHoursEndTime', '20:00')) || '20:00');
+    const stale = (await this.gpsStaleMinutes()) * 60e3;
     const open = await this.prisma.attendanceRecord.findMany({
       where: { checkOut: { not: null }, date: { gte: new Date(+now - 3 * 864e5) }, events: { some: { type: 'EXTRA_IN' } } },
       include: { events: { where: { type: { in: ['EXTRA_IN', 'EXTRA_OUT'] } }, orderBy: { at: 'desc' }, take: 1 }, employee: { include: { office: true } } },
@@ -521,32 +565,21 @@ export class AttendanceService {
     let ended = 0;
     for (const r of open) {
       if (r.events[0]?.type !== 'EXTRA_IN') continue;
+      const x = await this.openExtra(r.id);
+      if (!x) continue;
       const tz = r.employee.office?.timezone || 'Asia/Kolkata', l = localParts(now, tz);
       const day = r.date.toISOString().slice(0, 10);
-      const nextDay = l.date > day;
-      const p = await this.prisma.presence.findUnique({ where: { employeeId_date: { employeeId: r.employeeId, date: r.date } } });
-      const start = r.events[0].at;
-      const web = !(await this.prisma.deviceRegistration.count({ where: { employeeId: r.employeeId, active: true, platform: { not: 'WEB' } } }));
+      const cutoff = zonedTime(day, l.date > day ? 23 * 60 + 59 : endAt, tz);
       let at: Date, note: string;
-      if (web) {
-        // Web app (iPhone): extra hours count only if the employee stops them. Not stopped by the end time = not counted.
-        if (!nextDay && l.minutes < endAt) continue;
-        at = start; note = 'not_stopped';
-      } else {
-        // Android: the phone reports leaving the office, which ends them at that moment (zone()). Phone said it left
-        // without ending them: end at the time it left. Still inside: keep counting; past the end time with no report
-        // in the last 20 min (phone off / no signal): stop at the end time.
-        if (p?.zoneInside === false && p.zoneAt && +p.zoneAt >= +start) { at = p.zoneAt; note = 'lost'; }
-        else {
-          if (!nextDay && l.minutes < endAt) continue;
-          if (!nextDay && p?.zoneAt && +now - +p.zoneAt < 20 * 60e3) continue; // still reporting from the office
-          at = new Date(Math.max(+start, +zonedTime(day, nextDay ? 23 * 60 + 59 : endAt, tz))); note = 'end_time';
-        }
-      }
-      const rec = await this.finalize(r.id, r.checkOut!);
+      if (x.leftAt) { at = x.leftAt; note = 'lost'; }
+      else if (+now - +x.lastInside >= stale) { at = x.lastInside; note = 'no_location'; }
+      else if (l.date > day || l.minutes >= endAt) { at = cutoff; note = 'end_time'; }
+      else continue;
+      if (+at > +cutoff) at = cutoff;
+      const { rec, at: end } = await this.closeExtra(r.id, at, note);
+      at = end;
       const time = new Intl.DateTimeFormat('en-IN', { timeZone: tz, hour: '2-digit', minute: '2-digit' }).format(at);
-      await this.notify.toEmployee(r.employeeId, 'extra_end', 'Additional hours ended', note === 'not_stopped' ? 'You did not stop your additional hours, so they were not counted. Stop them in the app when you finish.' : `${note === 'lost' ? 'You left the office' : 'Your phone stopped reporting'}; counted until ${time}. Additional hours today: ${Math.floor(rec.extraMinutes / 60)}h ${rec.extraMinutes % 60}m.`);
-      this.notify.emitAdmins('attendance', { employeeId: r.employeeId, type: 'EXTRA_OUT', at, record: rec });
+      await this.notify.toEmployee(r.employeeId, 'extra_end', 'Additional hours ended', `${note === 'lost' ? 'You left the office' : note === 'no_location' ? 'No location from your phone in the office' : 'The day\'s limit was reached'}; counted until ${time}. Additional hours today: ${Math.floor(rec.extraMinutes / 60)}h ${rec.extraMinutes % 60}m.`);
       ended++;
     }
     return ended;
@@ -555,11 +588,11 @@ export class AttendanceService {
   /**
    * Every 5 min: someone who reached the office but did not confirm check-in (fingerprint / face / selfie) within
    * the set minutes is checked in automatically at their arrival time, marked UNVERIFIED.
-   * Setting autoCheckInMinutes (default 15, 0 = off). Not on weekly offs, holidays, leave, or after the shift.
+   * Setting autoCheckInMinutes (default 1 = right after arrival, 0 = off). Not on weekly offs, holidays, leave, or after the shift.
    */
   @Cron('*/5 * * * *')
   async autoCheckIns(now = new Date()) {
-    const after = Number(await this.leave.setting<any>('autoCheckInMinutes', 15));
+    const after = Number(await this.leave.setting<any>('autoCheckInMinutes', 1));
     if (!(after > 0)) return 0;
     const waiting = await this.prisma.presence.findMany({
       where: { stage: { in: ['ARRIVED', 'VERIFYING'] }, arrivedAt: { lte: new Date(+now - after * 60e3), gte: new Date(+now - 20 * 3600e3) }, employee: { active: true } },
@@ -589,7 +622,7 @@ export class AttendanceService {
       await this.prisma.attendanceEvent.create({ data: { recordId: record.id, employeeId: e.id, type: 'CHECK_IN', at, arrivedAt: at, latitude: p.latitude, longitude: p.longitude, distanceM: p.distanceM, verify: VerifyStatus.UNVERIFIED, source: 'system', method: 'auto' } });
       await this.prisma.presence.update({ where: { id: p.id }, data: { stage: 'CHECKED_IN', method: null, stageAt: now } });
       const time = new Intl.DateTimeFormat('en-IN', { timeZone: tz, hour: '2-digit', minute: '2-digit' }).format(at);
-      await this.notify.toEmployee(e.id, 'auto_checkin', `Checked in automatically at ${time}`, `You reached the office at ${time} but did not confirm within ${after} min, so you were checked in automatically (not verified).`);
+      await this.notify.toEmployee(e.id, 'auto_checkin', `Checked in automatically at ${time}`, `You reached the office at ${time} and were checked in automatically. Tap Verify now in the app to confirm with fingerprint, face or selfie.`);
       await this.notify.toAdmins('auto_checkin', `${e.name} was checked in automatically`, `${e.employeeCode} reached the office at ${time} and did not confirm within ${after} min. Marked "not verified".`);
       this.notify.emitAdmins('attendance', { employeeId: e.id, employeeCode: e.employeeCode, name: e.name, type: 'CHECK_IN', at, record });
       done++;
@@ -704,7 +737,9 @@ export class AttendanceService {
         const p = await this.prisma.presence.findUnique({ where: { employeeId_date: { employeeId: r.employeeId, date: r.date } } });
         const android = await this.prisma.deviceRegistration.count({ where: { employeeId: r.employeeId, active: true, platform: { not: 'WEB' } } });
         const sameDay = localParts(now, tz).date === r.date.toISOString().slice(0, 10);
-        if (android && p?.zoneInside === true && sameDay) continue;
+        // Still in the office only while the phone keeps reporting: no GPS / WiFi report for 30 min = gone.
+        const fresh = p?.zoneAt && +now - +p.zoneAt < (await this.gpsStaleMinutes()) * 60e3;
+        if (android && p?.zoneInside === true && sameDay && fresh) continue;
         if (android && p?.zoneInside && p.zoneAt && +p.zoneAt > +at) at = p.zoneAt; // last seen in the office
       }
       if (lastBreak?.type === 'BREAK_START' && lastBreak.source === 'geofence' && +lastBreak.at < +shiftEnd) {

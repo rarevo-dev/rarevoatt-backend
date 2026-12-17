@@ -92,15 +92,33 @@ export class LeaveService {
     return (s?.value as T) ?? def;
   }
 
-  async globalPolicy(): Promise<LeavePolicy> {
-    return { ...DEFAULT_POLICY, ...cleanPolicy(await this.setting<any>('leavePolicy', {})) };
+  /** Values of a policy row as a LeavePolicy. */
+  static fromRow(r: { yearly: number; monthly: number | null; monthlyLimit: number | null; carryForward: boolean }): LeavePolicy {
+    return { yearly: r.yearly, monthly: r.monthly, monthlyLimit: r.monthlyLimit, carryForward: r.carryForward };
   }
 
-  /** The company policy, this employee's own changes, and the result. */
+  /** The default named policy; created on first use from the old single company policy (Setting "leavePolicy"). */
+  async defaultPolicyRow() {
+    const row = await this.prisma.leavePolicy.findFirst({ where: { isDefault: true } });
+    if (row) return row;
+    const old = { ...DEFAULT_POLICY, ...cleanPolicy(await this.setting<any>('leavePolicy', {})) };
+    const any = await this.prisma.leavePolicy.findFirst({ orderBy: { createdAt: 'asc' } });
+    if (any) return this.prisma.leavePolicy.update({ where: { id: any.id }, data: { isDefault: true } });
+    return this.prisma.leavePolicy.upsert({ where: { name: 'Company policy' }, create: { name: 'Company policy', isDefault: true, ...old }, update: { isDefault: true } });
+  }
+
+  /** The default policy's values. */
+  async globalPolicy(): Promise<LeavePolicy> {
+    return LeaveService.fromRow(await this.defaultPolicyRow());
+  }
+
+  /** The employee's named policy (or the default), this employee's own changes, and the result. */
   async policyFor(employeeId: string) {
-    const [global, e] = await Promise.all([this.globalPolicy(), this.prisma.employee.findUnique({ where: { id: employeeId }, select: { leavePolicy: true, joinedAt: true } })]);
+    const e = await this.prisma.employee.findUnique({ where: { id: employeeId }, select: { leavePolicy: true, joinedAt: true, leavePolicyRef: true } });
+    const row = e?.leavePolicyRef || (await this.defaultPolicyRow());
+    const global = LeaveService.fromRow(row);
     const override = cleanPolicy(e?.leavePolicy);
-    return { global, override, effective: { ...global, ...override } as LeavePolicy, joinedAt: e?.joinedAt };
+    return { global, override, effective: { ...global, ...override } as LeavePolicy, joinedAt: e?.joinedAt, policyId: row.id, policyName: row.name, assigned: !!e?.leavePolicyRef };
   }
 
   /** Days that count as leave: not weekly off, not a holiday. */
@@ -259,15 +277,15 @@ export class LeaveService {
 
   /** Short balance for lists (employee cards). */
   async brief(employeeId: string, year: number) {
-    const [{ effective, override }, months] = await Promise.all([this.policyFor(employeeId), this.balance(employeeId, year)]);
+    const [{ effective, override, policyId, policyName }, months] = await Promise.all([this.policyFor(employeeId), this.balance(employeeId, year)]);
     const t = yearTotals(months, this.curMonth(year));
-    return { employeeId, yearly: effective.yearly, monthly: r2(effective.monthly ?? effective.yearly / 12), custom: Object.keys(override).length > 0, entitled: t.entitled, used: t.used, remainingYear: t.remainingYear, remainingThisMonth: t.remainingThisMonth, lop: t.lop };
+    return { employeeId, policyId, policyName, yearly: effective.yearly, monthly: r2(effective.monthly ?? effective.yearly / 12), custom: Object.keys(override).length > 0, entitled: t.entitled, used: t.used, remainingYear: t.remainingYear, remainingThisMonth: t.remainingThisMonth, lop: t.lop };
   }
 
   /** Yearly overview for the employee app and the admin profile. */
   async summary(employeeId: string, year: number) {
     const from = new Date(Date.UTC(year, 0, 1)), to = new Date(Date.UTC(year, 11, 31));
-    const [{ effective, override, global }, months, holidays, absent, pendingReqs, approved] = await Promise.all([
+    const [{ effective, override, global, policyName }, months, holidays, absent, pendingReqs, approved] = await Promise.all([
       this.policyFor(employeeId), this.balance(employeeId, year),
       this.prisma.holiday.findMany({ where: { date: { gte: from, lte: to } }, orderBy: { date: 'asc' } }),
       this.prisma.attendanceRecord.findMany({ where: { employeeId, status: 'ABSENT', date: { gte: from, lte: to } }, select: { leaveDeduct: true } }),
@@ -284,7 +302,7 @@ export class LeaveService {
     return {
       wfh: { ...wfhNow, month: cur, year: t.wfh },
       year, currentMonth: cur,
-      policy: { ...effective, monthlyAccrual: monthly, custom: Object.keys(override).length > 0, override, global },
+      policy: { ...effective, monthlyAccrual: monthly, custom: Object.keys(override).length > 0, override, global, name: policyName },
       yearly: effective.yearly, entitled: t.entitled, accruedSoFar: t.accruedSoFar, used: t.used, lapsed: t.lapsed,
       remainingYear: t.remainingYear, remainingThisMonth: t.remainingThisMonth,
       extraPaid: t.extraPaid, wfhDays: t.wfh, requestLop: t.lop,
