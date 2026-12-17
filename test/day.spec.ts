@@ -45,6 +45,10 @@ assert.equal(d.workMinutes, 540); assert.equal(d.halfDay, false);
 d = computeDay([], null, null, [], R, [M('10:00', '11:00'), M('10:30', '12:00')]); // no check-in, overlapping ranges
 assert.equal(d.workMinutes, 120); assert.equal(d.manualMinutes, 120); assert.equal(d.halfDay, true);
 
+// Additional hours still running (started 18:30, now 19:20): counted live in worked hours.
+d = computeDay([{ type: 'EXTRA_IN', at: t('18:30') }], t('09:30'), t('18:00'), [], R, [], t('19:20'));
+assert.equal(d.extraMinutes, 50); assert.equal(d.workMinutes, 510 + 50);
+
 // Rules: shift -> company -> employee override.
 const shift = { breakMinutes: 45, breakPaid: false, maxExitMinutes: 20, maxExitsPerDay: 3, exitDelayMinutes: 10, minWorkMinutes: 480, halfDayMinutes: 240, overtimeAfterMin: 540 };
 let r = resolveRules(shift, { wfhMonthlyLimit: 4 }, { breakMinutes: 90, maxExitsPerDay: null });

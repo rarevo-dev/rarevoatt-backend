@@ -75,7 +75,7 @@ export function mergeRanges(list: { fromAt: Date; toAt: Date }[]): [number, numb
 }
 const overlapMs = (a: number, b: number, ranges: [number, number][]) => ranges.reduce((t, [x, y]) => t + Math.max(0, Math.min(b, y) - Math.max(a, x)), 0);
 
-export function computeDay(events: DayEvent[], checkIn: Date | null, end: Date | null, visits: { fromAt: Date; toAt: Date }[], r: DayRules, manual: { fromAt: Date; toAt: Date }[] = []) {
+export function computeDay(events: DayEvent[], checkIn: Date | null, end: Date | null, visits: { fromAt: Date; toAt: Date }[], r: DayRules, manual: { fromAt: Date; toAt: Date }[] = [], now?: Date) {
   const man = mergeRanges(manual);
   const manualMs = man.reduce((t, [a, b]) => t + b - a, 0);
   if (!checkIn || !end) checkIn = end = null;
@@ -88,6 +88,7 @@ export function computeDay(events: DayEvent[], checkIn: Date | null, end: Date |
     else if (ev.type === 'EXTRA_IN' && xStart == null) xStart = +ev.at;
     else if (ev.type === 'EXTRA_OUT' && xStart != null) { extraMs += +ev.at - xStart; xStart = null; }
   }
+  if (xStart != null && now && +now > xStart) extraMs += +now - xStart; // additional hours still running: count up to now
   if (cur && end) spans.push({ a: +cur.at, b: +end, open: true, exit: cur.source === 'geofence', visitStart: cur.method === 'visit' });
   const grace = r.exitGraceMinutes * 60e3;
   let breakMs = 0, visitMs = 0, exitMs = 0, outMs = 0; // outMs: time out of the office (when that counts as checked out)

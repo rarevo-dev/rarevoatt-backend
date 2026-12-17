@@ -68,7 +68,7 @@ export class AttendanceService {
       rec.events ? Promise.resolve(rec.events) : this.prisma.attendanceEvent.findMany({ where: { recordId: rec.id }, select: { type: true, at: true, source: true, method: true } }),
       this.prisma.clientVisit.findMany({ where: { employeeId: rec.employeeId, date: rec.date, status: 'APPROVED' } }),
     ]);
-    return computeDay(events, rec.checkIn, rec.checkIn ? rec.checkOut || now : null, visits, rules, manual);
+    return computeDay(events, rec.checkIn, rec.checkIn ? rec.checkOut || now : null, visits, rules, manual, now);
   }
 
   /**
