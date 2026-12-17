@@ -34,14 +34,15 @@ export function cleanPolicy(b: any): LeavePolicyOverride {
   return out;
 }
 
-export interface MonthBalance { month: number; accrued: number; carriedIn: number; usable: number; used: number; lop: number; extra: number; wfh: number; remaining: number; carriedOut: number; lapsed: number }
+export interface MonthBalance { month: number; accrued: number; carriedIn: number; usable: number; used: number; lop: number; extra: number; wfh: number; adjusted: number; remaining: number; carriedOut: number; lapsed: number }
 
 /**
  * Pure month-by-month balance (full precision; see displayMonths). Each month adds `monthly` (default yearly / 12) from the joining month on, never
  * more than the yearly total in all. Usable = carried in + added, capped by the monthly limit. Unused days move to
  * the next month when carry forward is on; otherwise they lapse.
  */
-export function computeMonths(p: LeavePolicy, startMonth: number, used: number[], lop: number[] = [], extra: number[] = [], wfh: number[] = []): MonthBalance[] {
+/** `adjust`: admin adjustments per month (+ adds days, - takes days), added to that month's balance. */
+export function computeMonths(p: LeavePolicy, startMonth: number, used: number[], lop: number[] = [], extra: number[] = [], wfh: number[] = [], adjust: number[] = []): MonthBalance[] {
   const monthly = p.monthly ?? p.yearly / 12;
   const months: MonthBalance[] = [];
   let carry = 0, accruedSoFar = 0;
@@ -52,13 +53,14 @@ export function computeMonths(p: LeavePolicy, startMonth: number, used: number[]
       if (accrued < 1e-9) accrued = 0;
     }
     accruedSoFar += accrued;
-    const pool = carry + accrued;
+    const adjusted = adjust[m] || 0;
+    const pool = carry + accrued + adjusted;
     const usable = Math.max(0, p.monthlyLimit != null ? Math.min(pool, p.monthlyLimit) : pool);
     const u = used[m] || 0;
     const left = pool - u;
     // Unused days carry (or lapse); days used beyond the balance (e.g. under an older policy) come off later months.
     const carriedOut = left < 0 ? left : p.carryForward ? left : 0;
-    months.push({ month: m, accrued, carriedIn: carry, usable, used: u, lop: lop[m] || 0, extra: extra[m] || 0, wfh: wfh[m] || 0, remaining: Math.max(0, usable - u), carriedOut, lapsed: Math.max(0, left - carriedOut) });
+    months.push({ month: m, accrued, carriedIn: carry, usable, used: u, lop: lop[m] || 0, extra: extra[m] || 0, wfh: wfh[m] || 0, adjusted, remaining: Math.max(0, usable - u), carriedOut, lapsed: Math.max(0, left - carriedOut) });
     carry = carriedOut;
   }
   return months;
@@ -67,7 +69,7 @@ export function computeMonths(p: LeavePolicy, startMonth: number, used: number[]
 /** Year totals from the months, as seen in month `curMonth` (1..12). */
 export function yearTotals(months: MonthBalance[], curMonth: number) {
   const sum = (k: keyof MonthBalance) => r2(months.reduce((a, m) => a + (m[k] as number), 0));
-  const entitled = sum('accrued'), used = sum('used');
+  const entitled = r2(sum('accrued') + sum('adjusted')), used = sum('used');
   // Days that already lapsed (carry forward off) can't be used any more this year.
   const lapsed = r2(months.filter(m => m.month < curMonth).reduce((a, m) => a + m.lapsed, 0));
   return {
@@ -79,7 +81,7 @@ export function yearTotals(months: MonthBalance[], curMonth: number) {
 }
 
 /** Months rounded to 2 decimals for showing (the maths above uses full precision). */
-export const displayMonths = (months: MonthBalance[]) => months.map(m => ({ ...m, accrued: r2(m.accrued), carriedIn: r2(m.carriedIn), usable: r2(m.usable), remaining: r2(m.remaining), carriedOut: r2(m.carriedOut), lapsed: r2(m.lapsed) }));
+export const displayMonths = (months: MonthBalance[]) => months.map(m => ({ ...m, adjusted: r2(m.adjusted), accrued: r2(m.accrued), carriedIn: r2(m.carriedIn), usable: r2(m.usable), remaining: r2(m.remaining), carriedOut: r2(m.carriedOut), lapsed: r2(m.lapsed) }));
 
 @Injectable()
 export class LeaveService {
@@ -138,7 +140,9 @@ export class LeaveService {
     const startMonth = 1;
     const { used, lop, extra, wfh } = await this.byMonth(employeeId, year, excludeRequestId);
     for (const [m, n] of Object.entries(extraUsed)) used[+m] += n;
-    return computeMonths(effective, startMonth, used, lop, extra, wfh);
+    const adjust = Array(13).fill(0);
+    for (const a of await this.prisma.leaveAdjustment.findMany({ where: { employeeId, year } })) adjust[a.month] += a.days;
+    return computeMonths(effective, startMonth, used, lop, extra, wfh, adjust);
   }
 
   /** Splits days into paid (from the pool) and loss of pay, using what each month still allows. */
@@ -191,6 +195,66 @@ export class LeaveService {
     }
     const limit = rules.wfhMonthlyLimit;
     return { limit, used: approved, pending, left: limit == null ? null : Math.max(0, limit - approved - pending) };
+  }
+
+  /**
+   * Line-by-line ledger of a year, with a running balance: monthly credits, admin adjustments, approved leave days,
+   * absent days that used a leave, loss-of-pay days (no change), lapses and the year-end lapse.
+   */
+  async ledger(employeeId: string, year: number) {
+    const from = new Date(Date.UTC(year, 0, 1)), to = new Date(Date.UTC(year, 11, 31));
+    const [months, reqs, absents, adjustments, { effective }] = await Promise.all([
+      this.balance(employeeId, year),
+      this.prisma.leaveRequest.findMany({ where: { employeeId, status: 'APPROVED', kind: { not: 'WFH' }, fromDate: { lte: to }, toDate: { gte: from } }, include: { leaveType: true } }),
+      this.prisma.attendanceRecord.findMany({ where: { employeeId, status: 'ABSENT', date: { gte: from, lte: to } }, select: { date: true, leaveDeduct: true } }),
+      this.prisma.leaveAdjustment.findMany({ where: { employeeId, year }, orderBy: { createdAt: 'asc' } }),
+      this.policyFor(employeeId),
+    ]);
+    const cur = this.curMonth(year), now = new Date();
+    const lastMonth = year < now.getUTCFullYear() ? 12 : year > now.getUTCFullYear() ? 0 : cur;
+    type Line = { date: string; kind: string; label: string; days: number; ref?: string };
+    const lines: Line[] = [];
+    const ym = (m: number) => `${year}-${String(m).padStart(2, '0')}`;
+    for (const mb of months) {
+      if (mb.month > lastMonth) break;
+      if (mb.accrued) lines.push({ date: `${ym(mb.month)}-01`, kind: 'CREDIT', label: `Monthly credit (${effective.yearly} a year)`, days: mb.accrued });
+    }
+    for (const a of adjustments) if (a.month <= Math.max(lastMonth, a.month)) lines.push({ date: `${ym(a.month)}-01`, kind: 'ADJUST', label: `Adjusted by admin: ${a.reason}`, days: a.days, ref: a.id });
+    for (const r of reqs) {
+      const lopSet = new Set((r.lopDates || []).map(iso));
+      for (const d of (await this.workingDays(employeeId, requestDates(r))).filter(x => x.startsWith(String(year)))) {
+        const name = r.kind === 'EXTRA' ? `Extra leave (${r.leaveType?.name || 'Other'})` : r.leaveType?.name || 'Leave';
+        if (lopSet.has(d)) lines.push({ date: d, kind: 'LOP', label: `${name}: loss of pay`, days: 0, ref: r.id });
+        else if (r.kind === 'EXTRA') lines.push({ date: d, kind: 'EXTRA', label: `${name}: paid, not from the balance`, days: 0, ref: r.id });
+        else lines.push({ date: d, kind: 'LEAVE', label: name, days: -1, ref: r.id });
+      }
+    }
+    for (const a of absents) lines.push(a.leaveDeduct === 'LEAVE' ? { date: iso(a.date), kind: 'ABSENT', label: 'Absent: one leave used', days: -1 } : { date: iso(a.date), kind: 'LOP', label: 'Absent: loss of pay', days: 0 });
+    for (const mb of months) if (mb.month < lastMonth && mb.lapsed > 1e-9) lines.push({ date: `${ym(mb.month)}-${new Date(Date.UTC(year, mb.month, 0)).getUTCDate()}`, kind: 'LAPSE', label: 'Unused days lapsed (carry forward off)', days: -mb.lapsed });
+    const order: Record<string, number> = { CREDIT: 0, ADJUST: 1, LEAVE: 2, EXTRA: 2, ABSENT: 2, LOP: 2, LAPSE: 3, YEAR_END: 4 };
+    lines.sort((x, y) => x.date.localeCompare(y.date) || order[x.kind] - order[y.kind]);
+    let bal = 0;
+    const out = lines.map(l => { bal += l.days; return { ...l, days: r2(l.days), balance: r2(bal) }; });
+    // Year end: whatever is left lapses (the new year starts fresh).
+    if (lastMonth === 12 && year < now.getUTCFullYear() && bal > 1e-9) out.push({ date: `${year}-12-31`, kind: 'YEAR_END', label: 'Year end: unused leave lapses', days: r2(-bal), balance: 0 });
+    return { year, policy: effective, lines: out, balance: out.length ? out[out.length - 1].balance : 0 };
+  }
+
+  /** All employees' leave for a month (1..12) or the whole year (month 0): credited, used, LOP, balance. */
+  async report(employeeIds: string[], year: number, month: number) {
+    const rows = [];
+    for (const id of employeeIds) {
+      const months = await this.balance(id, year);
+      const sel = month ? months.filter(m => m.month === month) : months;
+      const pick = month ? months[month - 1] : null;
+      const sum = (k: keyof MonthBalance) => r2(sel.reduce((a, m) => a + (m[k] as number), 0));
+      const t = yearTotals(months, month || this.curMonth(year));
+      rows.push({
+        employeeId: id, credited: r2(sum('accrued') + sum('adjusted')), adjusted: sum('adjusted'), used: sum('used'), lop: sum('lop'), extraPaid: sum('extra'), wfh: sum('wfh'),
+        opening: pick ? r2(pick.carriedIn) : 0, closing: pick ? r2(pick.carriedIn + pick.accrued + pick.adjusted - pick.used) : t.remainingYear, remainingYear: t.remainingYear,
+      });
+    }
+    return rows;
   }
 
   /** Short balance for lists (employee cards). */

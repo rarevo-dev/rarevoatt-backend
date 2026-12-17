@@ -46,6 +46,7 @@ enum LeaveStatus {
   PENDING
   APPROVED
   REJECTED
+  CANCELLED // approved, then cancelled: the days are given back
 }
 
 enum Platform {
@@ -138,6 +139,7 @@ model Employee {
   /// Per-employee attendance rules; a missing key uses the shift / company value (see attendance/rules.ts).
   /// { breakMinutes?, breakPaid?, maxExitMinutes?, maxExitsPerDay?, wfhMonthlyLimit? }
   attendanceRules Json?
+  leaveAdjustments LeaveAdjustment[]
   adminAccount  Admin?               // admin-site login with a role, if given
   /// Special access: check in / out from anywhere (no office area or WiFi), with fingerprint / face / selfie.
   anywhereAccess Boolean            @default(false)
@@ -371,6 +373,8 @@ model LeaveRequest {
   leaveType   LeaveType?  @relation(fields: [leaveTypeId], references: [id])
   extraPaid   Boolean?    // EXTRA, set at approval: true = paid on top of the balance, false = loss of pay
   adminNote   String?
+  cancelledAt DateTime?
+  cancelledBy String?   // "admin:<id>" | "employee:<id>"
   fromDate    DateTime    @db.Date
   toDate      DateTime    @db.Date
   reason      String?
@@ -382,6 +386,21 @@ model LeaveRequest {
   decidedBy   String?
   decidedAt   DateTime?
   createdAt   DateTime    @default(now())
+}
+
+/// Manual change to an employee's leave balance by an admin (+ adds days, - takes days), with a reason.
+model LeaveAdjustment {
+  id         String   @id @default(uuid())
+  employeeId String
+  employee   Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  year       Int
+  month      Int      // 1..12: the month the change counts in
+  days       Float
+  reason     String
+  byAdminId  String?
+  createdAt  DateTime @default(now())
+
+  @@index([employeeId, year])
 }
 
 model Holiday {

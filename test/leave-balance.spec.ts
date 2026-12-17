@@ -70,6 +70,24 @@ assert.equal(sp.usedN[2], 3); assert.equal(sp.lop[2], 0);
 // A new year starts fresh: January only has its own 1.17 (nothing carried from December).
 assert.equal(D(raw(DEFAULT_POLICY, 1, used({})))[0].carriedIn, 0);
 
+// Spec example: closing balance = opening + 1.1667 credit - approved leave used.
+{
+  const months = raw(DEFAULT_POLICY, 1, used({ 2: 1, 4: 1, 5: 1 }));
+  const closing = months.map(x => Math.round((x.carriedIn + x.accrued - x.used) * 10000) / 10000);
+  assert.deepEqual(closing.slice(0, 6), [1.1667, 1.3333, 2.5, 2.6667, 2.8333, 4]);
+  // 1) no leave for three months -> 3.5; full year credits exactly 14, never more.
+  assert.equal(Math.round(raw(DEFAULT_POLICY, 1, used({}))[2].carriedOut * 1e6) / 1e6, 3.5);
+  assert.equal(yearTotals(raw(DEFAULT_POLICY, 1, used({})), 12).entitled, 14);
+  // 2) one leave every month: 14 credited - 12 used = 2 left at year end.
+  const all = used(Object.fromEntries(Array.from({ length: 12 }, (_, i) => [i + 1, 1])));
+  assert.equal(yearTotals(raw(DEFAULT_POLICY, 1, all), 12).remainingYear, 2);
+  // Admin adjustment: +2 in March is added to March's balance and carried on; -1 in May takes a day.
+  const adj = Array(13).fill(0); adj[3] = 2; adj[5] = -1;
+  const ma = D(raw(DEFAULT_POLICY, 1, used({}), [], [], [], adj));
+  assert.equal(ma[2].usable, 5.5); assert.equal(ma[4].adjusted, -1);
+  assert.equal(yearTotals(raw(DEFAULT_POLICY, 1, used({}), [], [], [], adj), 12).entitled, 15);
+}
+
 // Policy cleaning: null monthly = auto, '' limit = no limit, bad values ignored.
 assert.deepEqual(cleanPolicy({ yearly: '16', monthly: null, monthlyLimit: '', carryForward: false, junk: 1 }), { yearly: 16, monthly: null, monthlyLimit: null, carryForward: false });
 assert.deepEqual(cleanPolicy({ yearly: -2, monthly: 'x' }), {});

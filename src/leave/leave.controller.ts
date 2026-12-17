@@ -174,9 +174,86 @@ export class LeaveController {
   async cancel(@User() u: Principal, @Param('id') id: string) {
     const r = await this.prisma.leaveRequest.findFirst({ where: { id, employeeId: u.id } });
     if (!r) throw new NotFoundException();
-    if (r.status !== 'PENDING') throw new BadRequestException('Only waiting requests can be cancelled');
-    await this.prisma.leaveRequest.delete({ where: { id } });
+    if (r.status === 'PENDING') { await this.prisma.leaveRequest.delete({ where: { id } }); return { ok: true }; }
+    // An approved leave can be cancelled by the employee while none of its days has passed.
+    if (r.status !== 'APPROVED') throw new BadRequestException('This request can not be cancelled');
+    if (requestDates(r)[0] <= new Date().toISOString().slice(0, 10)) throw new BadRequestException('This leave has started. Ask your admin to cancel it.');
+    return this.cancelApproved(r.id, `employee:${u.id}`);
+  }
+
+  /** Admin: cancel an approved (or waiting) request; approved days are given back to the balance. */
+  @Kind('admin') @Post('requests/:id/cancel')
+  async adminCancel(@User() u: Principal, @Param('id') id: string, @Body() b: { note?: string }) {
+    const r = await this.prisma.leaveRequest.findUnique({ where: { id } });
+    if (!r) throw new NotFoundException();
+    await this.scoped(u, r.employeeId);
+    if (!['APPROVED', 'PENDING'].includes(r.status)) throw new BadRequestException('Only approved or waiting requests can be cancelled');
+    const out = await this.cancelApproved(id, `admin:${u.id}`, b?.note);
+    await audit(this.prisma, u, 'leave.cancel', id, b);
+    return out;
+  }
+
+  private async cancelApproved(id: string, by: string, note?: string) {
+    const r = await this.prisma.leaveRequest.update({ where: { id }, data: { status: 'CANCELLED', cancelledAt: new Date(), cancelledBy: by, adminNote: note?.slice(0, 500) || undefined } });
+    // Days already marked as leave (without check-in) are no longer leave: past days follow the normal absence rule.
+    const today = new Date().toISOString().slice(0, 10);
+    for (const d of requestDates(r)) {
+      const rec = await this.prisma.attendanceRecord.findUnique({ where: { employeeId_date: { employeeId: r.employeeId, date: dateOnly(d) } } });
+      if (!rec || rec.checkIn || !['LEAVE', 'WFH'].includes(rec.status)) continue;
+      if (d >= today) await this.prisma.attendanceRecord.delete({ where: { id: rec.id } });
+      else await this.prisma.attendanceRecord.update({ where: { id: rec.id }, data: { status: 'ABSENT', leaveDeduct: await this.leave.absenceDeduct(r.employeeId, dateOnly(d)) } });
+    }
+    await this.notify.toEmployee(r.employeeId, 'leave_cancelled', 'Leave cancelled', `Your ${kindLabel(r.kind)} for ${requestDates(r).join(', ')} was cancelled${by.startsWith('admin') ? ' by your admin' : ''}. ${r.kind === 'WFH' ? '' : 'The days are back in your balance.'}${note ? ` Note: ${note}` : ''}`);
+    return r;
+  }
+
+  /** Admin: add (+) or take (-) leave days, with a reason. Counts in the given month of the year. */
+  @Kind('admin') @Post('adjustments/:employeeId')
+  async adjust(@User() u: Principal, @Param('employeeId') id: string, @Body() b: { days: number; reason: string; year?: number; month?: number }) {
+    await this.scoped(u, id);
+    const days = Number(b?.days), reason = typeof b?.reason === 'string' ? b.reason.trim() : '';
+    if (!Number.isFinite(days) || days === 0 || Math.abs(days) > 366) throw new BadRequestException('Enter the days to add or take (e.g. 2 or -1)');
+    if (reason.length < 3) throw new BadRequestException('A reason is required');
+    const now = new Date();
+    const year = b.year ? +b.year : now.getUTCFullYear(), month = b.month ? +b.month : now.getUTCMonth() + 1;
+    if (!(month >= 1 && month <= 12)) throw new BadRequestException('Invalid month');
+    const a = await this.prisma.leaveAdjustment.create({ data: { employeeId: id, year, month, days: Math.round(days * 100) / 100, reason: reason.slice(0, 300), byAdminId: u.id } });
+    await audit(this.prisma, u, 'leave.adjust', id, a);
+    await this.notify.toEmployee(id, 'leave_adjusted', 'Leave balance changed', `${days > 0 ? `${days} day(s) added to` : `${-days} day(s) taken from`} your leave. Reason: ${reason}`);
+    return a;
+  }
+
+  @Kind('admin') @Get('adjustments/:employeeId')
+  async adjustments(@User() u: Principal, @Param('employeeId') id: string, @Query('year') year?: string) {
+    await this.scoped(u, id);
+    return this.prisma.leaveAdjustment.findMany({ where: { employeeId: id, year: +(year || new Date().getUTCFullYear()) }, orderBy: { createdAt: 'desc' } });
+  }
+
+  @Kind('admin') @Delete('adjustments/:adjId')
+  async removeAdjustment(@User() u: Principal, @Param('adjId') adjId: string) {
+    const a = await this.prisma.leaveAdjustment.findUnique({ where: { id: adjId } });
+    if (!a) throw new NotFoundException();
+    await this.scoped(u, a.employeeId);
+    await this.prisma.leaveAdjustment.delete({ where: { id: adjId } });
+    await audit(this.prisma, u, 'leave.adjust_remove', a.employeeId, a);
     return { ok: true };
+  }
+
+  /** Line-by-line leave ledger with running balance. */
+  @Kind('admin') @Get('ledger/:employeeId')
+  async ledgerFor(@User() u: Principal, @Param('employeeId') id: string, @Query('year') year?: string) {
+    await this.scoped(u, id);
+    return this.leave.ledger(id, +(year || new Date().getUTCFullYear()));
+  }
+  @Kind('employee') @Get('ledger')
+  myLedger(@User() u: Principal, @Query('year') year?: string) { return this.leave.ledger(u.id, +(year || new Date().getUTCFullYear())); }
+
+  /** Leave report for every employee: a month (1..12) or the whole year (month 0 / missing). */
+  @Kind('admin') @Get('report')
+  async report(@User() u: Principal, @Query('year') year?: string, @Query('month') month?: string) {
+    const emps = await this.prisma.employee.findMany({ where: { ...employeeScope(u) }, select: { id: true, name: true, employeeCode: true, department: { select: { name: true } } }, orderBy: { name: 'asc' } });
+    const rows = await this.leave.report(emps.map(e => e.id), +(year || new Date().getUTCFullYear()), +(month || 0));
+    return rows.map((r, i) => ({ ...r, name: emps[i].name, employeeCode: emps[i].employeeCode, department: emps[i].department?.name || null }));
   }
 
   /**
