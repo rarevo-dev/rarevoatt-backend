@@ -6,6 +6,7 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { audit } from '../common/audit';
 import { dateOnly } from '../common/time';
 import { LeaveService, cleanPolicy, requestDates } from './leave.service';
+import { officialHolidays } from '../events/events.controller';
 
 const KINDS = ['LEAVE', 'EXTRA', 'WFH'] as const;
 type ReqKind = typeof KINDS[number];
@@ -392,6 +393,22 @@ export class LeaveController {
   @Get('holidays') holidays(@Query('year') year?: string) {
     const y = +(year || new Date().getFullYear());
     return this.prisma.holiday.findMany({ where: { date: { gte: new Date(Date.UTC(y, 0, 1)), lte: new Date(Date.UTC(y, 11, 31)) } }, orderBy: { date: 'asc' } });
+  }
+  /** India's official holidays for a year, marked when already a company holiday. */
+  @Kind('admin') @Get('holidays/official')
+  async official(@Query('year') year?: string) {
+    const y = String(+(year || new Date().getUTCFullYear()));
+    const [list, mine] = await Promise.all([officialHolidays(), this.prisma.holiday.findMany({ where: { date: { gte: new Date(Date.UTC(+y, 0, 1)), lte: new Date(Date.UTC(+y, 11, 31)) } } })]);
+    const taken = new Set(mine.map(h => h.date.toISOString().slice(0, 10)));
+    return list.filter(h => h.date.startsWith(y)).map(h => ({ ...h, added: taken.has(h.date) }));
+  }
+  /** Add many holidays at once (picked from the official list or several dates). Dates already set are skipped. */
+  @Kind('admin') @Post('holidays/bulk')
+  async addHolidays(@Body() b: { items: { name: string; date: string }[] }) {
+    const items = (Array.isArray(b?.items) ? b.items : []).filter(i => i && String(i.name || '').trim() && /^\d{4}-\d{2}-\d{2}$/.test(String(i.date)));
+    if (!items.length) throw new BadRequestException('Choose at least one holiday');
+    const r = await this.prisma.holiday.createMany({ data: items.slice(0, 100).map(i => ({ name: String(i.name).trim().slice(0, 120), date: dateOnly(i.date) })), skipDuplicates: true });
+    return { added: r.count, skipped: items.length - r.count };
   }
   @Kind('admin') @Post('holidays') addHoliday(@Body() b: { name: string; date: string }) { return this.prisma.holiday.create({ data: { name: b.name, date: dateOnly(b.date) } }); }
   @Kind('admin') @Patch('holidays/:id') editHoliday(@Body() b: { name?: string; date?: string }, @Param('id') id: string) {

@@ -101,6 +101,9 @@ export class MyAttendanceController {
     return calendarFor(this.prisma, u.id, month);
   }
 
+  @Get('hours')
+  hours(@User() u: Principal, @Query('period') period: string, @Query('date') date?: string) { return hoursFor(this.prisma, u.id, period, date); }
+
   @Get('history')
   history(@User() u: Principal) {
     return this.prisma.attendanceRecord.findMany({ where: { employeeId: u.id }, orderBy: { date: 'desc' }, take: 30 });
@@ -110,12 +113,46 @@ export class MyAttendanceController {
 export async function calendarFor(prisma: PrismaService, employeeId: string, month: string) {
   const [y, m] = (month || new Date().toISOString().slice(0, 7)).split('-').map(Number);
   const from = new Date(Date.UTC(y, m - 1, 1)), to = new Date(Date.UTC(y, m, 0));
-  const [records, holidays, leaves] = await Promise.all([
+  const [records, holidays, leaves, events] = await Promise.all([
     prisma.attendanceRecord.findMany({ where: { employeeId, date: { gte: from, lte: to } }, include: { events: { select: { type: true, at: true, verify: true, photo: { select: { id: true, deleted: true } } } }, adjustments: { select: { id: true, fromAt: true, toAt: true, note: true } } } }),
     prisma.holiday.findMany({ where: { date: { gte: from, lte: to } } }),
     prisma.leaveRequest.findMany({ where: { employeeId, status: 'APPROVED', fromDate: { lte: to }, toDate: { gte: from } }, include: { leaveType: true } }),
+    prisma.companyEvent.findMany({ where: { date: { gte: from, lte: to } }, orderBy: { date: 'asc' } }),
   ]);
-  return { month: `${y}-${String(m).padStart(2, '0')}`, records, holidays, leaves };
+  return { month: `${y}-${String(m).padStart(2, '0')}`, records, holidays, leaves, events };
+}
+
+
+/**
+ * Worked hours over a day / week (Mon–Sun) / month / year around `date`: totals, average per worked day,
+ * office time (check-in to check-out) and one bar per day (per month for a year).
+ */
+export async function hoursFor(prisma: PrismaService, employeeId: string, period: string, date?: string) {
+  const p = ['day', 'week', 'month', 'year'].includes(period) ? period : 'week';
+  const ref = new Date((date && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : new Date(Date.now() + 330 * 6e4).toISOString().slice(0, 10)) + 'T00:00:00Z');
+  let from: Date, to: Date;
+  if (p === 'day') { from = ref; to = ref; }
+  else if (p === 'week') { from = new Date(+ref - ((ref.getUTCDay() + 6) % 7) * 864e5); to = new Date(+from + 6 * 864e5); }
+  else if (p === 'month') { from = new Date(Date.UTC(ref.getUTCFullYear(), ref.getUTCMonth(), 1)); to = new Date(Date.UTC(ref.getUTCFullYear(), ref.getUTCMonth() + 1, 0)); }
+  else { from = new Date(Date.UTC(ref.getUTCFullYear(), 0, 1)); to = new Date(Date.UTC(ref.getUTCFullYear(), 11, 31)); }
+  const recs = await prisma.attendanceRecord.findMany({ where: { employeeId, date: { gte: from, lte: to } }, orderBy: { date: 'asc' }, select: { date: true, checkIn: true, checkOut: true, workMinutes: true, breakMinutes: true, lateMinutes: true, overtimeMin: true, status: true } });
+  const now = Date.now();
+  const office = (r: any) => (r.checkIn ? Math.max(0, Math.round(((r.checkOut ? +r.checkOut : now) - +r.checkIn) / 6e4)) : 0);
+  const work = (r: any) => (r.checkIn && !r.checkOut ? Math.max(r.workMinutes || 0, 0) : r.workMinutes || 0);
+  const buckets: { key: string; label: string; work: number; office: number; days: number }[] = [];
+  if (p === 'year') for (let m = 0; m < 12; m++) buckets.push({ key: `${from.getUTCFullYear()}-${String(m + 1).padStart(2, '0')}`, label: ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][m], work: 0, office: 0, days: 0 });
+  else for (let t = +from; t <= +to; t += 864e5) { const d = new Date(t); buckets.push({ key: d.toISOString().slice(0, 10), label: p === 'week' ? ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][d.getUTCDay()] : String(d.getUTCDate()), work: 0, office: 0, days: 0 }); }
+  let totalWork = 0, totalOffice = 0, days = 0, late = 0, overtime = 0, breaks = 0;
+  for (const r of recs) {
+    const k = r.date.toISOString().slice(0, p === 'year' ? 7 : 10);
+    const b = buckets.find(x => x.key === k);
+    const w = work(r), o = office(r);
+    if (b) { b.work += w; b.office += o; if (r.checkIn) b.days++; }
+    totalWork += w; totalOffice += o; breaks += r.breakMinutes || 0; overtime += r.overtimeMin || 0;
+    if (r.checkIn) days++;
+    if (r.status === 'LATE') late++;
+  }
+  return { period: p, from: from.toISOString().slice(0, 10), to: to.toISOString().slice(0, 10), totalWork, totalOffice, days, avgWork: days ? Math.round(totalWork / days) : 0, avgOffice: days ? Math.round(totalOffice / days) : 0, lateDays: late, overtime, breaks, buckets };
 }
 
 /** Admin endpoints */
@@ -173,6 +210,12 @@ export class AttendanceController {
       orderBy: [{ date: 'desc' }, { checkIn: 'asc' }],
       take: 1000,
     });
+  }
+
+  @Get('hours/:employeeId')
+  async hours(@User() u: Principal, @Param('employeeId') id: string, @Query('period') period: string, @Query('date') date?: string) {
+    if (!(await this.prisma.employee.findFirst({ where: { id, ...employeeScope(u) } }))) throw new NotFoundException();
+    return hoursFor(this.prisma, id, period, date);
   }
 
   @Get('calendar/:employeeId')

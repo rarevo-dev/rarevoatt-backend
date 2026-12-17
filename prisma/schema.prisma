@@ -560,3 +560,19 @@ model ClientVisit {
   @@index([employeeId, date])
   @@index([status, createdAt])
 }
+
+/// A celebration, event or announcement the admin schedules. Shown on the app's home page and calendar;
+/// remindAt sends a push notification to every active employee once.
+model CompanyEvent {
+  id         String    @id @default(uuid())
+  title      String
+  note       String?
+  date       DateTime  @db.Date
+  kind       String    @default("CELEBRATION") // CELEBRATION | EVENT | ANNOUNCEMENT
+  popup      Boolean   @default(true) // greeting pop-up when the app opens that day
+  remindAt   DateTime?
+  remindSent Boolean   @default(false)
+  createdAt  DateTime  @default(now())
+
+  @@index([date])
+}

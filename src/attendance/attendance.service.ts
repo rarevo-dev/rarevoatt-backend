@@ -82,7 +82,15 @@ export class AttendanceService {
     if (d) Object.assign(data, { workMinutes: d.workMinutes, breakMinutes: d.breakMinutes, visitMinutes: d.visitMinutes, extraMinutes: d.extraMinutes, overtimeMin: d.overtimeMin, extraBreakMinutes: d.extraBreakMinutes, exitCount: d.exitCount, exitMinutes: d.exitMinutes, shortHours: d.shortHours });
     const open = !!r.checkIn && !r.checkOut;
     if (r.statusOverride) data.status = r.statusOverride;
-    else if (d && !open) data.status = d.halfDay ? 'HALF_DAY' : r.lateMinutes > 0 ? 'LATE' : 'PRESENT';
+    else if (d && !open) {
+      // Setting "late can be covered": came late but stayed on until a full day was worked = Present, not Late.
+      let late = r.lateMinutes > 0;
+      if (late && !d.halfDay && (await this.leave.setting('lateCoverEvening', false))) {
+        const { rules } = await loadRules(this.prisma, r.employeeId);
+        if (d.workMinutes >= rules.minWorkMinutes) late = false;
+      }
+      data.status = d.halfDay ? 'HALF_DAY' : late ? 'LATE' : 'PRESENT';
+    }
     if (d && !open && !r.checkIn && !r.statusOverride && d.workMinutes === 0) delete data.status;
     if (data.status && data.status !== 'ABSENT' && r.leaveDeduct && r.status === 'ABSENT') data.leaveDeduct = null; // not absent any more: leave / LOP given back
     return this.prisma.attendanceRecord.update({ where: { id: recordId }, data });

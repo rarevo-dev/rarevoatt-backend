@@ -21,6 +21,7 @@ import { DevicesController } from './devices/devices.controller';
 import { DevicesService } from './devices/devices.service';
 import { WebAuthnService, WebController } from './web/web.controller';
 import { LeaveService } from './leave/leave.service';
+import { EventReminders, EventsController } from './events/events.controller';
 import { VisitsController } from './visits/visits.controller';
 
 @Module({
@@ -29,7 +30,7 @@ import { VisitsController } from './visits/visits.controller';
     ScheduleModule.forRoot(),
     JwtModule.register({ global: true, secret: process.env.JWT_SECRET }),
   ],
-  controllers: [HealthController, AuthController, EmployeesController, DepartmentsController, OfficesController, ShiftsController, AttendanceController, MyAttendanceController, LeaveController, NotificationsController, ReportsController, AppReleaseController, AdminReleaseController, AdminController, DevicesController, WebController, VisitsController],
-  providers: [{ provide: APP_GUARD, useClass: AuthGuard }, AttendanceService, NotificationsService, RealtimeGateway, DevicesService, WebAuthnService, LeaveService, AttendanceCleanup],
+  controllers: [HealthController, AuthController, EmployeesController, DepartmentsController, OfficesController, ShiftsController, AttendanceController, MyAttendanceController, LeaveController, NotificationsController, ReportsController, AppReleaseController, AdminReleaseController, AdminController, DevicesController, WebController, VisitsController, EventsController],
+  providers: [{ provide: APP_GUARD, useClass: AuthGuard }, AttendanceService, NotificationsService, RealtimeGateway, DevicesService, WebAuthnService, LeaveService, AttendanceCleanup, EventReminders],
 })
 export class AppModule {}
