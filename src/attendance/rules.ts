@@ -122,13 +122,14 @@ export function computeDay(events: DayEvent[], checkIn: Date | null, end: Date |
   const span = checkIn && end ? Math.max(0, min(+end - +checkIn)) : 0;
   const manualOutside = checkIn && end ? manualMs - overlapMs(+checkIn, +end, man) : manualMs;
   const outMinutes = min(outMs);
-  const workMinutes = Math.max(0, span - outMinutes - (r.breakPaid ? extraBreakMinutes : breakMinutes) + min(manualOutside));
+  const shiftWork = Math.max(0, span - outMinutes - (r.breakPaid ? extraBreakMinutes : breakMinutes) + min(manualOutside));
+  const workMinutes = shiftWork + extraMinutes; // extra hours (after check-out / additional hours) are part of worked hours
   const halfDay = workMinutes < r.halfDayMinutes;
   return {
     workMinutes, breakMinutes, visitMinutes, extraMinutes, extraBreakMinutes,
     breakAllowed: r.breakMinutes, breakLeft: Math.max(0, r.breakMinutes - breakMinutes), breakPaid: r.breakPaid,
     exitCount: exits.length, exitMinutes: min(exitMs), exits, segments, outMinutes, exitIsCheckout: !!r.exitIsCheckout,
-    overtimeMin: Math.max(0, workMinutes - r.overtimeAfterMin) + extraMinutes,
+    overtimeMin: Math.max(0, shiftWork - r.overtimeAfterMin) + extraMinutes,
     halfDay, shortHours: !halfDay && workMinutes < r.minWorkMinutes,
     targetMinutes: r.minWorkMinutes, outNow: spans.some(s => s.open && s.exit), manualMinutes: min(manualMs),
   };
