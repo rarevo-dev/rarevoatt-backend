@@ -159,7 +159,7 @@ export class AttendanceService {
         if (vm === 'EITHER' && !method) throw new BadRequestException('Confirm with fingerprint, face or a selfie');
         inp.method = method as any;
       }
-      if (verify === VerifyStatus.OUTSIDE_RADIUS && !auto && inp.latitude != null && inp.longitude != null) {
+      if (verify === VerifyStatus.OUTSIDE_RADIUS && !auto && inp.type !== 'EXTRA_OUT' && inp.latitude != null && inp.longitude != null) {
         await this.notify.toAdmins('verification_failed', 'Attendance verification failed', `${e.name} (${e.employeeCode}) tried to ${inp.type === 'CHECK_IN' ? 'check in' : 'check out'} ${Math.round(outsideBy(e.office.geofence, inp.latitude, inp.longitude))} m outside ${e.office.name}.`);
         throw new BadRequestException(`You are ${Math.round(outsideBy(e.office.geofence, inp.latitude, inp.longitude))} m outside the office area. Move inside ${e.office.name} or connect to the office WiFi to continue.`);
       }
@@ -190,8 +190,17 @@ export class AttendanceService {
       }
     }
 
+    // Stopping additional hours outside the office: only the time up to the last moment seen in the office counts.
+    let stopNote: string | undefined;
+    if (inp.type === 'EXTRA_OUT' && verify === VerifyStatus.OUTSIDE_RADIUS) {
+      const start = await this.prisma.attendanceEvent.findFirst({ where: { recordId: record.id, type: 'EXTRA_IN' }, orderBy: { at: 'desc' } });
+      const p = await this.prisma.presence.findUnique({ where: { employeeId_date: { employeeId, date: record.date } } });
+      const lastIn = p?.zoneInside === false && p.zoneAt ? p.zoneAt : null;
+      now = new Date(Math.max(+(start?.at || now), Math.min(+now, +(lastIn || start?.at || now))));
+      stopNote = 'outside';
+    }
     const event = await this.prisma.attendanceEvent.create({
-      data: { recordId: record.id, employeeId, type: inp.type, at: now, method: inp.source === 'manual' ? 'manual' : auto ? 'auto' : inp.method, arrivedAt: now !== punchAt ? now : inp.arrivedAt, latitude: inp.latitude, longitude: inp.longitude, distanceM, verify, source: wfh ? 'wfh' : anywhere ? 'anywhere' : inp.source || 'app', clientId: inp.clientId, offline: !!inp.offline, wifi },
+      data: { recordId: record.id, employeeId, type: inp.type, at: now, method: stopNote || (inp.source === 'manual' ? 'manual' : auto ? 'auto' : inp.method), arrivedAt: now !== punchAt && !stopNote ? now : inp.arrivedAt, latitude: inp.latitude, longitude: inp.longitude, distanceM, verify, source: wfh ? 'wfh' : anywhere ? 'anywhere' : inp.source || 'app', clientId: inp.clientId, offline: !!inp.offline, wifi },
     });
     if (inp.photo) await this.savePhoto(event.id, inp.photo);
 
@@ -496,9 +505,11 @@ export class AttendanceService {
   }
 
   /**
-   * Every 5 min: additional hours end automatically at the set time (setting extraHoursEndTime, default 20:00),
-   * unless the phone still reports being in the office (GPS or office WiFi in the last 20 min): then they keep counting
-   * until the employee leaves or ends them. Hard stop at 23:59 so a day never runs into the next.
+   * Every 5 min, additional hours that are still running:
+   * - Android: count while the phone is in the office; leaving ends them at once (zone()). If the phone goes silent,
+   *   they stop at the end time (setting extraHoursEndTime, default 20:00).
+   * - Web app (iPhone): count only if the employee stops them; not stopped by extraHoursEndTime (default 20:00) = 0 counted.
+   * Stopping outside the office counts only up to the time they left (punch()).
    */
   @Cron('*/5 * * * *')
   async endExtraHours(now = new Date()) {
@@ -513,16 +524,28 @@ export class AttendanceService {
       const tz = r.employee.office?.timezone || 'Asia/Kolkata', l = localParts(now, tz);
       const day = r.date.toISOString().slice(0, 10);
       const nextDay = l.date > day;
-      if (!nextDay && l.minutes < endAt) continue;
       const p = await this.prisma.presence.findUnique({ where: { employeeId_date: { employeeId: r.employeeId, date: r.date } } });
-      const stillIn = !nextDay && p?.zoneInside === true && p.zoneAt && +now - +p.zoneAt < 20 * 60e3;
-      if (stillIn) continue; // still in the office: keep counting
-      const cut = zonedTime(day, nextDay ? 23 * 60 + 59 : endAt, tz);
-      const at = p?.zoneAt && p.zoneInside && +p.zoneAt > +cut ? p.zoneAt : +cut > +r.events[0].at ? cut : now;
-      await this.prisma.attendanceEvent.create({ data: { recordId: r.id, employeeId: r.employeeId, type: 'EXTRA_OUT', at, verify: VerifyStatus.VERIFIED, source: 'system', method: 'auto' } });
+      const start = r.events[0].at;
+      const web = !(await this.prisma.deviceRegistration.count({ where: { employeeId: r.employeeId, active: true, platform: { not: 'WEB' } } }));
+      let at: Date, note: string;
+      if (web) {
+        // Web app (iPhone): extra hours count only if the employee stops them. Not stopped by the end time = not counted.
+        if (!nextDay && l.minutes < endAt) continue;
+        at = start; note = 'not_stopped';
+      } else {
+        // Android: the phone reports leaving the office, which ends them at that moment (zone()). Phone said it left
+        // without ending them: end at the time it left. Still inside: keep counting; past the end time with no report
+        // in the last 20 min (phone off / no signal): stop at the end time.
+        if (p?.zoneInside === false && p.zoneAt && +p.zoneAt >= +start) { at = p.zoneAt; note = 'lost'; }
+        else {
+          if (!nextDay && l.minutes < endAt) continue;
+          if (!nextDay && p?.zoneAt && +now - +p.zoneAt < 20 * 60e3) continue; // still reporting from the office
+          at = new Date(Math.max(+start, +zonedTime(day, nextDay ? 23 * 60 + 59 : endAt, tz))); note = 'end_time';
+        }
+      }
       const rec = await this.finalize(r.id, r.checkOut!);
       const time = new Intl.DateTimeFormat('en-IN', { timeZone: tz, hour: '2-digit', minute: '2-digit' }).format(at);
-      await this.notify.toEmployee(r.employeeId, 'extra_end', 'Additional hours ended', `Ended automatically at ${time}. Additional hours today: ${Math.floor(rec.extraMinutes / 60)}h ${rec.extraMinutes % 60}m.`);
+      await this.notify.toEmployee(r.employeeId, 'extra_end', 'Additional hours ended', note === 'not_stopped' ? 'You did not stop your additional hours, so they were not counted. Stop them in the app when you finish.' : `${note === 'lost' ? 'You left the office' : 'Your phone stopped reporting'}; counted until ${time}. Additional hours today: ${Math.floor(rec.extraMinutes / 60)}h ${rec.extraMinutes % 60}m.`);
       this.notify.emitAdmins('attendance', { employeeId: r.employeeId, type: 'EXTRA_OUT', at, record: rec });
       ended++;
     }
