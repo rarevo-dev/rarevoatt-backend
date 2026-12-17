@@ -396,6 +396,7 @@ model LeaveAdjustment {
   year       Int
   month      Int      // 1..12: the month the change counts in
   days       Float
+  kind       String   @default("ADJUST") // ADJUST: added to / taken from the balance | TAKEN: leave already taken (counts as used)
   reason     String
   byAdminId  String?
   createdAt  DateTime @default(now())

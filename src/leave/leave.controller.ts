@@ -223,6 +223,31 @@ export class LeaveController {
     return a;
   }
 
+  /**
+   * Set an employee's balance as it is now: leave taken so far this year and leave remaining. Saved as
+   * adjustments in the current month, so from here monthly credits add and approved leave / absences deduct.
+   */
+  @Kind('admin') @Post('set-balance/:employeeId')
+  async setBalance(@User() u: Principal, @Param('employeeId') id: string, @Body() b: { remaining: number; taken?: number | null; reason?: string }) {
+    await this.scoped(u, id);
+    const remaining = Number(b?.remaining), taken = b?.taken == null || (b.taken as any) === '' ? null : Number(b.taken);
+    if (!Number.isFinite(remaining) || remaining < 0 || remaining > 366) throw new BadRequestException('Enter the remaining days');
+    if (taken != null && (!Number.isFinite(taken) || taken < 0 || taken > 366)) throw new BadRequestException('Enter the days taken');
+    const reason = (typeof b?.reason === 'string' && b.reason.trim()) || 'Balance set by admin';
+    const now = new Date(), year = now.getUTCFullYear(), month = now.getUTCMonth() + 1;
+    const r2 = (n: number) => Math.round(n * 100) / 100;
+    let s = await this.leave.summary(id, year);
+    if (taken != null && Math.abs(taken - s.used) > 0.004)
+      await this.prisma.leaveAdjustment.create({ data: { employeeId: id, year, month, kind: 'TAKEN', days: r2(taken - s.used), reason: `${reason} (taken so far ${taken})`, byAdminId: u.id } });
+    s = await this.leave.summary(id, year);
+    if (Math.abs(remaining - s.remainingYear) > 0.004)
+      await this.prisma.leaveAdjustment.create({ data: { employeeId: id, year, month, kind: 'ADJUST', days: r2(remaining - s.remainingYear), reason: `${reason} (remaining ${remaining})`, byAdminId: u.id } });
+    s = await this.leave.summary(id, year);
+    await audit(this.prisma, u, 'leave.set_balance', id, { remaining, taken, reason });
+    await this.notify.toEmployee(id, 'leave_adjusted', 'Leave balance set', `Your leave this year: ${s.used} taken, ${s.remainingYear} remaining. ${reason}`);
+    return { used: s.used, remainingYear: s.remainingYear, remainingThisMonth: s.remainingThisMonth, entitled: s.entitled };
+  }
+
   @Kind('admin') @Get('adjustments/:employeeId')
   async adjustments(@User() u: Principal, @Param('employeeId') id: string, @Query('year') year?: string) {
     await this.scoped(u, id);

@@ -141,7 +141,7 @@ export class LeaveService {
     const { used, lop, extra, wfh } = await this.byMonth(employeeId, year, excludeRequestId);
     for (const [m, n] of Object.entries(extraUsed)) used[+m] += n;
     const adjust = Array(13).fill(0);
-    for (const a of await this.prisma.leaveAdjustment.findMany({ where: { employeeId, year } })) adjust[a.month] += a.days;
+    for (const a of await this.prisma.leaveAdjustment.findMany({ where: { employeeId, year } })) { if (a.kind === 'TAKEN') used[a.month] += a.days; else adjust[a.month] += a.days; }
     return computeMonths(effective, startMonth, used, lop, extra, wfh, adjust);
   }
 
@@ -219,7 +219,7 @@ export class LeaveService {
       if (mb.month > lastMonth) break;
       if (mb.accrued) lines.push({ date: `${ym(mb.month)}-01`, kind: 'CREDIT', label: `Monthly credit (${effective.yearly} a year)`, days: mb.accrued });
     }
-    for (const a of adjustments) if (a.month <= Math.max(lastMonth, a.month)) lines.push({ date: `${ym(a.month)}-01`, kind: 'ADJUST', label: `Adjusted by admin: ${a.reason}`, days: a.days, ref: a.id });
+    for (const a of adjustments) lines.push(a.kind === 'TAKEN' ? { date: `${ym(a.month)}-01`, kind: 'TAKEN', label: `Leave taken (set by admin): ${a.reason}`, days: -a.days, ref: a.id } : { date: `${ym(a.month)}-01`, kind: 'ADJUST', label: `Adjusted by admin: ${a.reason}`, days: a.days, ref: a.id });
     for (const r of reqs) {
       const lopSet = new Set((r.lopDates || []).map(iso));
       for (const d of (await this.workingDays(employeeId, requestDates(r))).filter(x => x.startsWith(String(year)))) {
@@ -231,7 +231,7 @@ export class LeaveService {
     }
     for (const a of absents) lines.push(a.leaveDeduct === 'LEAVE' ? { date: iso(a.date), kind: 'ABSENT', label: 'Absent: one leave used', days: -1 } : { date: iso(a.date), kind: 'LOP', label: 'Absent: loss of pay', days: 0 });
     for (const mb of months) if (mb.month < lastMonth && mb.lapsed > 1e-9) lines.push({ date: `${ym(mb.month)}-${new Date(Date.UTC(year, mb.month, 0)).getUTCDate()}`, kind: 'LAPSE', label: 'Unused days lapsed (carry forward off)', days: -mb.lapsed });
-    const order: Record<string, number> = { CREDIT: 0, ADJUST: 1, LEAVE: 2, EXTRA: 2, ABSENT: 2, LOP: 2, LAPSE: 3, YEAR_END: 4 };
+    const order: Record<string, number> = { CREDIT: 0, ADJUST: 1, TAKEN: 1, LEAVE: 2, EXTRA: 2, ABSENT: 2, LOP: 2, LAPSE: 3, YEAR_END: 4 };
     lines.sort((x, y) => x.date.localeCompare(y.date) || order[x.kind] - order[y.kind]);
     let bal = 0;
     const out = lines.map(l => { bal += l.days; return { ...l, days: r2(l.days), balance: r2(bal) }; });
