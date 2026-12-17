@@ -423,7 +423,8 @@ export class AttendanceService {
         action = 'break_start';
         await this.notify.toAdmins('zone_left', visit ? `${e.name} left for a client visit` : `${e.name} left the office during the shift`,
           visit ? `${e.employeeCode} left at ${time} for ${visit.client}${visit.status === 'PENDING' ? ' (visit not approved yet)' : ''}.` : `${e.employeeCode} left the office area at ${time}. Counted as a break until they come back.`);
-        await this.notify.toEmployee(employeeId, 'auto_break', visit ? 'Client visit started' : 'Break started automatically', visit ? `You left the office at ${time} for ${visit.client}.` : `You left the office at ${time}. This time counts as a break until you are back.`);
+        const asOut = (await loadRules(this.prisma, employeeId)).rules.exitIsCheckout;
+        await this.notify.toEmployee(employeeId, 'auto_break', visit ? 'Client visit started' : asOut ? `Checked out at ${time}` : 'Break started automatically', visit ? `You left the office at ${time} for ${visit.client}.` : asOut ? `You left the office at ${time}. Coming back checks you in again automatically, no fingerprint needed.` : `You left the office at ${time}. This time counts as a break until you are back.`);
         emit('BREAK_START');
         // Too many exits today: tell the admins once, when the limit is first passed.
         const { rules } = await loadRules(this.prisma, employeeId);
@@ -436,7 +437,8 @@ export class AttendanceService {
         action = 'break_end';
         const mins = Math.round((+inp.at - +lastBreak!.at) / 60000);
         await this.notify.toAdmins('zone_back', `${e.name} is back in the office`, `${e.employeeCode} came back at ${time} after ${mins} min.`);
-        await this.notify.toEmployee(employeeId, 'auto_break_end', 'Welcome back', `Break ended at ${time} (${mins} min).`);
+        const asOut2 = (await loadRules(this.prisma, employeeId)).rules.exitIsCheckout && lastBreak!.method !== 'visit';
+        await this.notify.toEmployee(employeeId, 'auto_break_end', asOut2 ? `Checked in again at ${time}` : 'Welcome back', asOut2 ? `Welcome back. You were out ${mins} min (not counted as work).` : `Break ended at ${time} (${mins} min).`);
         emit('BREAK_END');
       }
     } else if (insideNow && !inExtra && afterEnd && (await this.leave.setting('extraHoursEnabled', true))) {
@@ -670,6 +672,16 @@ export class AttendanceService {
       // If an approved client visit covered that time, the visit counts as work until it ends (at most the shift end).
       const lastBreak = r.events.find(x => x.type === 'BREAK_START' || x.type === 'BREAK_END');
       let leftAt: Date | null = null;
+      // Android, still in the office after the shift: keep working (the extra time counts) until they leave or midnight.
+      // The phone reports leaving, which checks them out. The web app (iPhone) can't, so it closes at the shift end.
+      const stillOpenExit = lastBreak?.type === 'BREAK_START' && lastBreak.source === 'geofence';
+      if (!stillOpenExit) {
+        const p = await this.prisma.presence.findUnique({ where: { employeeId_date: { employeeId: r.employeeId, date: r.date } } });
+        const android = await this.prisma.deviceRegistration.count({ where: { employeeId: r.employeeId, active: true, platform: { not: 'WEB' } } });
+        const sameDay = localParts(now, tz).date === r.date.toISOString().slice(0, 10);
+        if (android && p?.zoneInside && p.zoneAt && +now - +p.zoneAt < 45 * 60e3 && sameDay) continue;
+        if (android && p?.zoneInside && p.zoneAt && +p.zoneAt > +at) at = p.zoneAt; // last seen in the office
+      }
       if (lastBreak?.type === 'BREAK_START' && lastBreak.source === 'geofence' && +lastBreak.at < +shiftEnd) {
         const visit = await this.prisma.clientVisit.findFirst({ where: { employeeId: r.employeeId, status: 'APPROVED', fromAt: { lte: shiftEnd }, toAt: { gt: lastBreak.at } }, orderBy: { toAt: 'desc' } });
         leftAt = lastBreak.at;

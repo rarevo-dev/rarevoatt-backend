@@ -32,6 +32,10 @@ assert.equal(d.breakLeft, 20); assert.equal(d.workMinutes, 190);
 d = computeDay([{ type: 'EXTRA_IN', at: t('19:00') }, { type: 'EXTRA_OUT', at: t('20:00') }], t('09:30'), t('12:30'), [], R);
 assert.equal(d.halfDay, true); assert.equal(d.overtimeMin, 60);
 
+// Leaving the office = checked out: 9:30-18:30 with 13:00-14:00 out -> 8h worked, the hour out is not paid break.
+d = computeDay([...exit('13:00', '14:00'), { type: 'BREAK_START', at: t('16:00'), source: 'app' }, { type: 'BREAK_END', at: t('16:15'), source: 'app' }], t('09:30'), t('18:30'), [], { ...R, exitIsCheckout: true });
+assert.equal(d.outMinutes, 60); assert.equal(d.breakMinutes, 15); assert.equal(d.extraBreakMinutes, 0); assert.equal(d.workMinutes, 480);
+
 // Admin marks time as worked: an hour while out of the office is not break; time outside check-in..out is added.
 const M = (a: string, b: string) => ({ fromAt: t(a), toAt: t(b) });
 d = computeDay(exit('13:00', '14:00'), t('09:30'), t('18:30'), [], { ...R, breakPaid: false }, [M('13:00', '14:00')]);

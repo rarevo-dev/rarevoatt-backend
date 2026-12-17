@@ -10,6 +10,7 @@ export interface DayRules {
   maxExitMinutes: number | null; // one exit longer than this alerts (null = never)
   maxExitsPerDay: number | null; // more exits than this alerts (null = no limit)
   exitGraceMinutes: number;      // exits shorter than this are ignored
+  exitIsCheckout?: boolean;      // leaving the office = checked out (time out is not work, not paid break); back = checked in again
   minWorkMinutes: number;        // full day
   halfDayMinutes: number;        // below this = half day
   overtimeAfterMin: number;
@@ -33,13 +34,13 @@ export function cleanRules(b: any): RulesOverride {
 
 type ShiftLike = { breakMinutes: number; breakPaid: boolean; maxExitMinutes: number | null; maxExitsPerDay: number | null; exitDelayMinutes: number; minWorkMinutes: number; halfDayMinutes: number; overtimeAfterMin: number } | null | undefined;
 
-export function resolveRules(shift: ShiftLike, company: { wfhMonthlyLimit?: any; wfhRequiresCheckIn?: any }, override: any): { rules: Rules; base: Rules; override: RulesOverride } {
+export function resolveRules(shift: ShiftLike, company: { wfhMonthlyLimit?: any; wfhRequiresCheckIn?: any; exitIsCheckout?: any }, override: any): { rules: Rules; base: Rules; override: RulesOverride } {
   const base: Rules = {
     breakMinutes: shift?.breakMinutes ?? 60, breakPaid: shift?.breakPaid ?? true,
     maxExitMinutes: shift ? shift.maxExitMinutes : 30, maxExitsPerDay: shift?.maxExitsPerDay ?? null,
     exitGraceMinutes: shift?.exitDelayMinutes ?? 15,
     minWorkMinutes: shift?.minWorkMinutes ?? 480, halfDayMinutes: shift?.halfDayMinutes ?? 240, overtimeAfterMin: shift?.overtimeAfterMin ?? 540,
-    wfhMonthlyLimit: int(company.wfhMonthlyLimit, 31) ?? null, wfhRequiresCheckIn: company.wfhRequiresCheckIn !== false,
+    wfhMonthlyLimit: int(company.wfhMonthlyLimit, 31) ?? null, wfhRequiresCheckIn: company.wfhRequiresCheckIn !== false, exitIsCheckout: company.exitIsCheckout !== false,
   };
   const o = cleanRules(override);
   return { rules: { ...base, ...o }, base, override: o };
@@ -49,7 +50,7 @@ export function resolveRules(shift: ShiftLike, company: { wfhMonthlyLimit?: any;
 export async function loadRules(prisma: Pick<PrismaClient, 'employee' | 'setting'>, employeeId: string) {
   const [e, settings] = await Promise.all([
     prisma.employee.findUnique({ where: { id: employeeId }, select: { attendanceRules: true, shift: true } }),
-    prisma.setting.findMany({ where: { key: { in: ['wfhMonthlyLimit', 'wfhRequiresCheckIn'] } } }),
+    prisma.setting.findMany({ where: { key: { in: ['wfhMonthlyLimit', 'wfhRequiresCheckIn', 'exitIsCheckout'] } } }),
   ]);
   const company = Object.fromEntries(settings.map(s => [s.key, s.value as any]));
   return resolveRules(e?.shift, company, e?.attendanceRules);
@@ -89,7 +90,7 @@ export function computeDay(events: DayEvent[], checkIn: Date | null, end: Date |
   }
   if (cur && end) spans.push({ a: +cur.at, b: +end, open: true, exit: cur.source === 'geofence', visitStart: cur.method === 'visit' });
   const grace = r.exitGraceMinutes * 60e3;
-  let breakMs = 0, visitMs = 0, exitMs = 0;
+  let breakMs = 0, visitMs = 0, exitMs = 0, outMs = 0; // outMs: time out of the office (when that counts as checked out)
   const exits: Exit[] = [];
   // Coloured day bar: time away from work, split into approved client visit and break.
   const segments: { from: Date; to: Date; kind: 'visit' | 'break' }[] = [];
@@ -101,7 +102,9 @@ export function computeDay(events: DayEvent[], checkIn: Date | null, end: Date |
     for (const x of visits) v += Math.max(0, Math.min(s.b, +x.toAt) - Math.max(s.a, +x.fromAt));
     v = Math.min(v, s.b - s.a);
     const mo = overlapMs(s.a, s.b, man); // marked as worked by an admin
-    breakMs += Math.max(0, s.b - s.a - v - mo); visitMs += v;
+    const away = Math.max(0, s.b - s.a - v - mo);
+    if (s.exit && r.exitIsCheckout) outMs += away; else breakMs += away;
+    visitMs += v;
     let t = s.a;
     for (const [x, y] of vr) {
       const a = Math.max(s.a, x), b = Math.min(s.b, y);
@@ -118,12 +121,13 @@ export function computeDay(events: DayEvent[], checkIn: Date | null, end: Date |
   const extraBreakMinutes = Math.max(0, breakMinutes - r.breakMinutes);
   const span = checkIn && end ? Math.max(0, min(+end - +checkIn)) : 0;
   const manualOutside = checkIn && end ? manualMs - overlapMs(+checkIn, +end, man) : manualMs;
-  const workMinutes = Math.max(0, span - (r.breakPaid ? extraBreakMinutes : breakMinutes) + min(manualOutside));
+  const outMinutes = min(outMs);
+  const workMinutes = Math.max(0, span - outMinutes - (r.breakPaid ? extraBreakMinutes : breakMinutes) + min(manualOutside));
   const halfDay = workMinutes < r.halfDayMinutes;
   return {
     workMinutes, breakMinutes, visitMinutes, extraMinutes, extraBreakMinutes,
     breakAllowed: r.breakMinutes, breakLeft: Math.max(0, r.breakMinutes - breakMinutes), breakPaid: r.breakPaid,
-    exitCount: exits.length, exitMinutes: min(exitMs), exits, segments,
+    exitCount: exits.length, exitMinutes: min(exitMs), exits, segments, outMinutes, exitIsCheckout: !!r.exitIsCheckout,
     overtimeMin: Math.max(0, workMinutes - r.overtimeAfterMin) + extraMinutes,
     halfDay, shortHours: !halfDay && workMinutes < r.minWorkMinutes,
     targetMinutes: r.minWorkMinutes, outNow: spans.some(s => s.open && s.exit), manualMinutes: min(manualMs),

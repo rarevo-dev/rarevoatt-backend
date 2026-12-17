@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, NotFoundException, Param, Patch, Put, Post, Query } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, Get, NotFoundException, Param, Patch, Put, Post, Query } from '@nestjs/common';
 import * as bcrypt from 'bcryptjs';
 import { randomInt } from 'crypto';
 import { PrismaService } from '../common/prisma.service';
@@ -113,6 +113,18 @@ export class EmployeesController {
     await audit(this.prisma, u, 'employee.create', e.id, { employeeCode });
     // Temporary password is returned once and never stored in plain text.
     return { employee: e, credentials: { employeeId: employeeCode, temporaryPassword: password } };
+  }
+
+  /**
+   * Attendance role for several employees: OFFICE (office area or office WiFi needed) or ANYWHERE
+   * (no location needed; reminded to check in at shift start and to check out at shift end).
+   */
+  @Post('bulk-role')
+  async bulkRole(@User() u: Principal, @Body() b: { ids: string[]; role: 'OFFICE' | 'ANYWHERE' }) {
+    if (!Array.isArray(b?.ids) || !b.ids.length || !['OFFICE', 'ANYWHERE'].includes(b.role)) throw new BadRequestException('Choose employees and a role');
+    const r = await this.prisma.employee.updateMany({ where: { id: { in: b.ids.slice(0, 500) }, ...employeeScope(u) }, data: { anywhereAccess: b.role === 'ANYWHERE' } });
+    await audit(this.prisma, u, 'employee.bulk_role', undefined, b);
+    return { updated: r.count };
   }
 
   @Patch(':id')
