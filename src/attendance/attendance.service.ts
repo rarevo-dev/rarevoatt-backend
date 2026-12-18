@@ -430,6 +430,7 @@ export class AttendanceService {
    *  - left during the shift -> automatic break (or client visit time, if a visit covers it)
    *  - back during the shift -> automatic break ends
    *  - left after the shift -> automatic check-out
+   *  - checked out during the shift, left and came back before it ends -> checked in again (no new verification)
    *  - back after check-out and after the shift -> extra hours start; leaving again ends them
    * Before check-in it is the same as presence (arrived / left).
    */
@@ -458,6 +459,7 @@ export class AttendanceService {
       return { action: 'presence' };
     }
     if (rec.wfh) return { action: 'wfh' }; // working from home: the office area does not matter today
+    const before = await this.prisma.presence.findUnique({ where: { employeeId_date: { employeeId, date } } }); // the report before this one
     await this.prisma.presence.updateMany({ where: { employeeId, date }, data: { zoneAt: inp.at, unknownAlertAt: null, ...(insideNow || leaving ? { zoneInside: insideNow } : {}) } });
     const sh = e.shift, start = sh ? hm(sh.startTime) : 9 * 60 + 30, end = sh ? hm(sh.endTime) : 18 * 60 + 30;
     const afterEnd = end > start ? local.minutes >= end : local.minutes >= end && local.minutes < start;
@@ -500,7 +502,18 @@ export class AttendanceService {
         await this.notify.toEmployee(employeeId, 'auto_break_end', asOut2 ? `Checked in again at ${time}` : 'Welcome back', asOut2 ? `Welcome back. You were out ${mins} min (not counted as work).` : `Break ended at ${time} (${mins} min).`);
         emit('BREAK_END');
       }
-    } else if (insideNow && !inExtra && afterEnd && (await this.leave.setting('extraHoursEnabled', true))) {
+    } else if (insideNow && !inExtra && !afterEnd && +inp.at > +rec.checkOut && before?.zoneInside === false && before.zoneAt && +before.zoneAt >= +rec.checkOut) {
+      // Checked out during the shift, seen outside since then, and back now: the day goes on. The time out is an exit.
+      // (Only after being seen outside, so checking out and staying at the desk does not check in again.)
+      if (!onBreak) await this.prisma.attendanceEvent.create({ data: { recordId: rec.id, employeeId, type: 'BREAK_START', at: rec.checkOut, verify: VerifyStatus.VERIFIED, source: 'geofence', method: 'auto', offline: !!inp.offline } });
+      await add('BREAK_END', 'auto');
+      await this.prisma.attendanceRecord.update({ where: { id: rec.id }, data: { checkOut: null, longExitAlertAt: null, ...(rec.statusOverride ? {} : { status: AttendanceStatus.WORKING }) } });
+      action = 'break_end';
+      const mins = Math.round((+inp.at - +rec.checkOut) / 60000);
+      await this.notify.toAdmins('zone_back', `${e.name} is back in the office`, `${e.employeeCode} came back at ${time}, ${mins} min after checking out. Checked in again automatically.`);
+      await this.notify.toEmployee(employeeId, 'auto_break_end', `Checked in again at ${time}`, `Welcome back. You were out ${mins} min (not counted as work). No fingerprint needed.`);
+      emit('BREAK_END');
+    } else if (insideNow && !inExtra && afterEnd && local.minutes < (await this.extraEnd(rec.lateMinutes)) && (await this.leave.setting('extraHoursEnabled', true))) {
       await add('EXTRA_IN', 'auto');
       action = 'extra_start';
       await this.notify.toAdmins('extra_start', `${e.name} came back after the shift`, `${e.employeeCode} is back in the office at ${time}. Counting extra hours.`);
@@ -554,6 +567,12 @@ export class AttendanceService {
     return { configured, match, anywhere: e.anywhereAccess };
   }
 
+  /** Minute of the day additional hours stop: setting extraHoursEndTime, or midnight for someone making up late time. */
+  private async extraEnd(lateMinutes: number) {
+    if (lateMinutes > 0 && (await this.leave.setting<any>('lateCoverEvening', true)) !== false) return 1440;
+    return hm(String(await this.leave.setting<any>('extraHoursEndTime', '20:00')) || '20:00');
+  }
+
   /** Minutes without a GPS / office WiFi report after which the phone counts as gone (setting, default 30). */
   async gpsStaleMinutes() {
     const n = Number(await this.leave.setting('extraHoursGpsMinutes', 30));
@@ -594,8 +613,6 @@ export class AttendanceService {
    */
   @Cron('*/5 * * * *')
   async endExtraHours(now = new Date()) {
-    const cover = (await this.leave.setting<any>('lateCoverEvening', true)) !== false;
-    const normalEnd = hm(String(await this.leave.setting<any>('extraHoursEndTime', '20:00')) || '20:00');
     const stale = (await this.gpsStaleMinutes()) * 60e3;
     const open = await this.prisma.attendanceRecord.findMany({
       where: { checkOut: { not: null }, date: { gte: new Date(+now - 3 * 864e5) }, events: { some: { type: 'EXTRA_IN' } } },
@@ -608,7 +625,7 @@ export class AttendanceService {
       if (!x) continue;
       const tz = r.employee.office?.timezone || 'Asia/Kolkata', l = localParts(now, tz);
       const day = r.date.toISOString().slice(0, 10);
-      const endAt = cover && r.lateMinutes > 0 ? 1440 : normalEnd;
+      const endAt = await this.extraEnd(r.lateMinutes);
       const cutoff = zonedTime(day, l.date > day ? Math.max(endAt, 23 * 60 + 59) : endAt, tz);
       let at: Date, note: string;
       if (x.leftAt) { at = x.leftAt; note = 'lost'; }
