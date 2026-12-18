@@ -1,0 +1,86 @@
+// Run: npx ts-node test/late-cover.spec.ts
+import 'reflect-metadata';
+import * as assert from 'assert';
+import { AttendanceService } from '../src/attendance/attendance.service';
+import { computeDay, lateBalance, resolveRules } from '../src/attendance/rules';
+
+const t = (hm: string, day = 16) => new Date(`2026-12-${day}T${hm}:00+05:30`);
+const shift = { startTime: '10:00', endTime: '18:00', breakMinutes: 60, breakPaid: true, maxExitMinutes: 30, maxExitsPerDay: null, exitDelayMinutes: 15, minWorkMinutes: 480, halfDayMinutes: 240, overtimeAfterMin: 540 };
+const extra = (a: string, b?: string) => [{ type: 'EXTRA_IN', at: t(a) }, ...(b ? [{ type: 'EXTRA_OUT', at: t(b) }] : [])];
+
+/** The real service on a small in-memory record. */
+function setup(rec: any, settings: Record<string, any> = {}) {
+  const r = { id: 'r1', employeeId: 'e1', date: new Date('2026-12-16T00:00:00Z'), status: 'WORKING', statusOverride: null, leaveDeduct: null, events: [], ...rec };
+  const rows = Object.entries(settings).map(([key, value]) => ({ key, value }));
+  const desc = () => ({ ...r, events: r.events.filter((e: any) => e.type.startsWith('EXTRA')).sort((a: any, b: any) => +b.at - +a.at).slice(0, 1), employee: { name: 'A', employeeCode: 'E1', office: null } });
+  const prisma: any = {
+    employee: { findUnique: async () => ({ attendanceRules: null, shift }) },
+    setting: { findMany: async () => rows },
+    attendanceAdjustment: { findMany: async () => [] }, clientVisit: { findMany: async () => [] },
+    presence: { findUnique: async () => ({ zoneInside: true, zoneAt: r.seen }) },
+    attendanceEvent: { create: async ({ data }: any) => { r.events.push(data); } },
+    attendanceRecord: { findUnique: async () => desc(), findMany: async () => [desc()], findUniqueOrThrow: async () => r, update: async ({ data }: any) => Object.assign(r, data) },
+    $transaction: (x: any[]) => Promise.all(x),
+  };
+  const leave: any = { setting: async (k: string, d: any) => settings[k] ?? d };
+  const notify: any = { emitAdmins() {}, toEmployee: async () => {}, toAdmins: async () => {} };
+  return { r, svc: new AttendanceService(prisma, notify, leave) };
+}
+
+(async () => {
+  const rules = resolveRules(shift, {}, null).rules;
+  assert.equal(rules.lateCoverEvening, true); // on by default
+  assert.equal(resolveRules(shift, { lateCoverEvening: false }, null).rules.lateCoverEvening, false);
+
+  // 42 min late, left at the shift end: stays late, 42 min remaining.
+  let { r, svc } = setup({ checkIn: t('10:42'), lateMinutes: 42 });
+  await svc.finalize('r1', t('18:00'));
+  assert.equal(r.status, 'LATE'); assert.equal(r.workMinutes, 438);
+  assert.deepEqual(lateBalance(r, rules), { late: 42, madeUp: 0, remaining: 42 });
+
+  // Stayed until 18:42 without checking out: full day, Present.
+  ({ r, svc } = setup({ checkIn: t('10:42'), lateMinutes: 42 }));
+  await svc.finalize('r1', t('18:42'));
+  assert.equal(r.status, 'PRESENT'); assert.deepEqual(lateBalance(r, rules), { late: 42, madeUp: 42, remaining: 0 });
+
+  // Stayed 20 min: still late, 22 min remaining.
+  ({ r, svc } = setup({ checkIn: t('10:42'), lateMinutes: 42 }));
+  await svc.finalize('r1', t('18:20'));
+  assert.equal(r.status, 'LATE'); assert.deepEqual(lateBalance(r, rules), { late: 42, madeUp: 20, remaining: 22 });
+
+  // Came back 19:00-20:00 as extra hours: 42 min fill the day, only 18 min are overtime.
+  ({ r, svc } = setup({ checkIn: t('10:42'), lateMinutes: 42, events: extra('19:00', '20:00') }));
+  await svc.finalize('r1', t('18:00'));
+  assert.equal(r.status, 'PRESENT'); assert.equal(r.workMinutes, 498); assert.equal(r.overtimeMin, 18);
+  // On time: all extra hours stay overtime, as before.
+  assert.equal(computeDay(extra('19:00', '20:00'), t('10:00'), t('18:00'), [], rules).overtimeMin, 60);
+  // Setting off: late stays late.
+  ({ r, svc } = setup({ checkIn: t('10:42'), lateMinutes: 42 }, { lateCoverEvening: false }));
+  await svc.finalize('r1', t('18:42'));
+  assert.equal(r.status, 'LATE');
+  // Left at noon: half day.
+  ({ r, svc } = setup({ checkIn: t('10:42'), lateMinutes: 42 }));
+  await svc.finalize('r1', t('12:00'));
+  assert.equal(r.status, 'HALF_DAY'); assert.equal(lateBalance(r, rules).remaining, 42);
+
+  // Extra hours running at 21:00: an on-time day ends at 20:00, a late day goes on until midnight at most.
+  const run = () => ({ checkOut: t('18:00'), events: extra('19:00') });
+  ({ r, svc } = setup({ ...run(), checkIn: t('10:00'), lateMinutes: 0, seen: t('21:00') }));
+  assert.equal(await svc.endExtraHours(t('21:00')), 1); assert.equal(r.extraMinutes, 60);
+  ({ r, svc } = setup({ ...run(), checkIn: t('15:00'), lateMinutes: 300, seen: t('21:00') }));
+  assert.equal(await svc.endExtraHours(t('21:00')), 0);
+  r.seen = t('00:02', 17);
+  assert.equal(await svc.endExtraHours(t('00:04', 17)), 1);
+  assert.equal(r.extraMinutes, 300); assert.equal(r.workMinutes, 480); assert.equal(r.status, 'PRESENT');
+
+  // Past days: only those with full hours are listed; applying changes the status and overtime, not the hours.
+  const past = { status: 'LATE', checkIn: t('10:42'), checkOut: t('18:00'), lateMinutes: 42, extraMinutes: 60, overtimeMin: 60 };
+  ({ r, svc } = setup({ ...past, workMinutes: 470 }));
+  assert.equal((await svc.lateCovered({})).length, 0);
+  ({ r, svc } = setup({ ...past, workMinutes: 498 }));
+  assert.equal((await svc.lateCovered({})).length, 1); assert.equal(r.status, 'LATE'); // preview changes nothing
+  assert.equal((await svc.applyLateCovered({}, ['other'])).length, 0); assert.equal(r.status, 'LATE');
+  await svc.applyLateCovered({}, ['r1']);
+  assert.equal(r.status, 'PRESENT'); assert.equal(r.workMinutes, 498); assert.equal(r.overtimeMin, 18);
+  console.log('late cover: all checks passed');
+})().catch(e => { console.error(e); process.exit(1); });

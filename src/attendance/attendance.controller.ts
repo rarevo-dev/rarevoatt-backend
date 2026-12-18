@@ -6,7 +6,7 @@ import { EventType } from '@prisma/client';
 import { PrismaService } from '../common/prisma.service';
 import { Kind, Principal, User, employeeScope } from '../common/auth.guard';
 import { AttendanceService, PresenceStage, UPLOAD_DIR, deviceTime } from './attendance.service';
-import { loadRules } from './rules';
+import { lateBalance, loadRules } from './rules';
 import { calendarLeaves } from '../leave/leave.service';
 import { WebAuthnService } from '../web/web.controller';
 import { dateOnly, localParts } from '../common/time';
@@ -114,13 +114,14 @@ export class MyAttendanceController {
 export async function calendarFor(prisma: PrismaService, employeeId: string, month: string) {
   const [y, m] = (month || new Date().toISOString().slice(0, 7)).split('-').map(Number);
   const from = new Date(Date.UTC(y, m - 1, 1)), to = new Date(Date.UTC(y, m, 0));
-  const [records, holidays, leaves, events] = await Promise.all([
+  const [records, holidays, leaves, events, { rules }] = await Promise.all([
     prisma.attendanceRecord.findMany({ where: { employeeId, date: { gte: from, lte: to } }, include: { events: { select: { type: true, at: true, verify: true, photo: { select: { id: true, deleted: true } } } }, adjustments: { select: { id: true, fromAt: true, toAt: true, note: true } } } }),
     prisma.holiday.findMany({ where: { date: { gte: from, lte: to } } }),
     prisma.leaveRequest.findMany({ where: { employeeId, status: 'APPROVED', fromDate: { lte: to }, toDate: { gte: from } }, include: { leaveType: true } }),
     prisma.companyEvent.findMany({ where: { date: { gte: from, lte: to } }, orderBy: { date: 'asc' } }),
+    loadRules(prisma, employeeId),
   ]);
-  return { month: `${y}-${String(m).padStart(2, '0')}`, records, holidays, leaves: calendarLeaves(leaves, from, to), events };
+  return { month: `${y}-${String(m).padStart(2, '0')}`, records: records.map(r => { const l = lateBalance(r, rules); return { ...r, lateMadeUp: l.madeUp, lateRemaining: l.remaining }; }), holidays, leaves: calendarLeaves(leaves, from, to), events };
 }
 
 
@@ -137,13 +138,14 @@ export async function hoursFor(prisma: PrismaService, employeeId: string, period
   else if (p === 'month') { from = new Date(Date.UTC(ref.getUTCFullYear(), ref.getUTCMonth(), 1)); to = new Date(Date.UTC(ref.getUTCFullYear(), ref.getUTCMonth() + 1, 0)); }
   else { from = new Date(Date.UTC(ref.getUTCFullYear(), 0, 1)); to = new Date(Date.UTC(ref.getUTCFullYear(), 11, 31)); }
   const recs = await prisma.attendanceRecord.findMany({ where: { employeeId, date: { gte: from, lte: to } }, orderBy: { date: 'asc' }, select: { date: true, checkIn: true, checkOut: true, workMinutes: true, breakMinutes: true, lateMinutes: true, overtimeMin: true, status: true } });
+  const { rules } = await loadRules(prisma, employeeId);
   const now = Date.now();
   const office = (r: any) => (r.checkIn ? Math.max(0, Math.round(((r.checkOut ? +r.checkOut : now) - +r.checkIn) / 6e4)) : 0);
   const work = (r: any) => (r.checkIn && !r.checkOut ? Math.max(r.workMinutes || 0, 0) : r.workMinutes || 0);
   const buckets: { key: string; label: string; work: number; office: number; days: number }[] = [];
   if (p === 'year') for (let m = 0; m < 12; m++) buckets.push({ key: `${from.getUTCFullYear()}-${String(m + 1).padStart(2, '0')}`, label: ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][m], work: 0, office: 0, days: 0 });
   else for (let t = +from; t <= +to; t += 864e5) { const d = new Date(t); buckets.push({ key: d.toISOString().slice(0, 10), label: p === 'week' ? ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][d.getUTCDay()] : String(d.getUTCDate()), work: 0, office: 0, days: 0 }); }
-  let totalWork = 0, totalOffice = 0, days = 0, late = 0, overtime = 0, breaks = 0;
+  let totalWork = 0, totalOffice = 0, days = 0, late = 0, overtime = 0, breaks = 0, lateMinutes = 0, lateMadeUp = 0, lateRemaining = 0;
   for (const r of recs) {
     const k = r.date.toISOString().slice(0, p === 'year' ? 7 : 10);
     const b = buckets.find(x => x.key === k);
@@ -152,8 +154,9 @@ export async function hoursFor(prisma: PrismaService, employeeId: string, period
     totalWork += w; totalOffice += o; breaks += r.breakMinutes || 0; overtime += r.overtimeMin || 0;
     if (r.checkIn) days++;
     if (r.status === 'LATE') late++;
+    const l = lateBalance(r, rules); lateMinutes += l.late; lateMadeUp += l.madeUp; lateRemaining += l.remaining;
   }
-  return { period: p, from: from.toISOString().slice(0, 10), to: to.toISOString().slice(0, 10), totalWork, totalOffice, days, avgWork: days ? Math.round(totalWork / days) : 0, avgOffice: days ? Math.round(totalOffice / days) : 0, lateDays: late, overtime, breaks, buckets };
+  return { period: p, from: from.toISOString().slice(0, 10), to: to.toISOString().slice(0, 10), totalWork, totalOffice, days, avgWork: days ? Math.round(totalWork / days) : 0, avgOffice: days ? Math.round(totalOffice / days) : 0, lateDays: late, lateMinutes, lateMadeUp, lateRemaining, overtime, breaks, buckets };
 }
 
 /** Admin endpoints */
@@ -321,6 +324,19 @@ export class AttendanceController {
     // When the phone reached / left the office area that day (before check-in), shown as a placeholder.
     const presence = await this.prisma.presence.findUnique({ where: { employeeId_date: { employeeId: id, date: dateOnly(date) } }, select: { stage: true, arrivedAt: true, leftAt: true } });
     return { date, record, presence, day: record ? await this.svc.dayNumbers(record) : null, shift: e.shift, timezone: e.office?.timezone || 'Asia/Kolkata' };
+  }
+
+  /** Past days marked Late whose hours reached a full day (preview; nothing is changed). */
+  @Get('late-covered')
+  lateCovered(@User() u: Principal) { return this.svc.lateCovered(employeeScope(u)); }
+
+  /** Marks the chosen ones of those days Present. */
+  @Post('late-covered')
+  async applyLateCovered(@User() u: Principal, @Body() b: { ids: string[] }) {
+    if (!Array.isArray(b.ids) || !b.ids.length || !b.ids.every(x => typeof x === 'string')) throw new BadRequestException('Choose the days');
+    const days = await this.svc.applyLateCovered(employeeScope(u), b.ids);
+    await audit(this.prisma, u, 'attendance.late_covered', undefined, { days: days.map(d => ({ id: d.id, date: d.date, employeeCode: d.employeeCode })) });
+    return { updated: days.length };
   }
 
   /** Set the status of one or more days (fullDay: PRESENT also counts the shift hours as worked). */

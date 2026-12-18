@@ -5,7 +5,7 @@ import { PrismaService } from '../common/prisma.service';
 import { Kind, Principal, User, employeeScope } from '../common/auth.guard';
 import { audit } from '../common/audit';
 import { LeaveService } from '../leave/leave.service';
-import { cleanRules, loadRules } from '../attendance/rules';
+import { cleanRules, lateBalance, loadRules } from '../attendance/rules';
 import { Prisma } from '@prisma/client';
 import { DevicesService } from '../devices/devices.service';
 
@@ -63,10 +63,13 @@ export class EmployeesController {
       this.prisma.leaveRequest.count({ where: { employeeId: id, status: 'PENDING', fromDate: { lt: to }, toDate: { gte: from } } }),
     ]);
     const c: Record<string, number> = { PRESENT: 0, LATE: 0, ABSENT: 0, HALF_DAY: 0, LEAVE: 0, HOLIDAY: 0, WORKING: 0, WFH: 0 };
+    const { rules } = await loadRules(this.prisma, id);
+    let lateMadeUp = 0, lateRemaining = 0;
     let work = 0, late = 0, ot = 0, extra = 0, visit = 0, absentLop = 0, absentLeave = 0, brk = 0, extraBreak = 0, exits = 0, exitMin = 0, wfh = 0, short = 0;
     for (const r of records) {
-      c[r.status]++; work += r.workMinutes; late += r.lateMinutes; ot += r.overtimeMin; extra += r.extraMinutes; visit += r.visitMinutes;
+      c[r.status]++; work += r.workMinutes; ot += r.overtimeMin; extra += r.extraMinutes; visit += r.visitMinutes;
       brk += r.breakMinutes; extraBreak += r.extraBreakMinutes; exits += r.exitCount; exitMin += r.exitMinutes;
+      const l = lateBalance(r, rules); late += l.late; lateMadeUp += l.madeUp; lateRemaining += l.remaining;
       if (r.wfh || r.status === 'WFH') wfh++; if (r.shortHours) short++;
       if (r.status === 'ABSENT') r.leaveDeduct === 'LEAVE' ? absentLeave++ : absentLop++;
     }
@@ -76,7 +79,7 @@ export class EmployeesController {
     return {
       employee: e, year, month,
       counts: { present: c.PRESENT + c.LATE, late: c.LATE, absent: c.ABSENT, halfDay: c.HALF_DAY, leave: c.LEAVE, holiday: c.HOLIDAY, open: c.WORKING, wfh, shortHours: short },
-      minutes: { work, late, overtime: ot, extra, visit, break: brk, extraBreak, exits: exitMin },
+      minutes: { work, late, lateMadeUp, lateRemaining, overtime: ot, extra, visit, break: brk, extraBreak, exits: exitMin },
       exits,
       wfh: leave.wfh,
       lop: { total: leaveLop + absentLop, fromLeave: leaveLop, fromAbsent: absentLop },
@@ -86,7 +89,7 @@ export class EmployeesController {
         types: leave.types.map((t: any) => ({ id: t.id, name: t.name, yearly: t.yearly, used: month ? pick(t).used : t.used, lop: month ? pick(t).lop : t.lop,
           remaining: month ? pick(t).remaining : t.remainingYear, remainingYear: t.remainingYear })),
       },
-      records,
+      records: records.map(r => ({ ...r, lateRemaining: lateBalance(r, rules).remaining })),
     };
   }
 

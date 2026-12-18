@@ -10,7 +10,7 @@ import { dateOnly, haversineM, hm, localParts, zonedTime } from '../common/time'
 import { inZone, outsideBy } from '../common/zone';
 import { normBssid, wifiMatch } from '../common/wifi';
 import { LeaveService } from '../leave/leave.service';
-import { computeDay, loadRules } from './rules';
+import { computeDay, loadRules, Rules } from './rules';
 
 export const UPLOAD_DIR = process.env.UPLOAD_DIR || path.resolve('uploads');
 
@@ -60,7 +60,7 @@ export class AttendanceService {
   }
 
   /** Live numbers for an open (or closed) day: worked, break used / allowed, extra break, exits with times. */
-  async dayNumbers(rec: { id: string; employeeId: string; date: Date; checkIn: Date | null; checkOut: Date | null; events?: { type: string; at: Date; source: string | null; method: string | null }[] }, now = new Date()) {
+  async dayNumbers(rec: { id: string; employeeId: string; date: Date; checkIn: Date | null; checkOut: Date | null; lateMinutes?: number; events?: { type: string; at: Date; source: string | null; method: string | null }[] }, now = new Date()) {
     const manual = await this.prisma.attendanceAdjustment.findMany({ where: { recordId: rec.id }, select: { fromAt: true, toAt: true } });
     if (!rec.checkIn && !manual.length) return null;
     const [{ rules }, events, visits] = await Promise.all([
@@ -68,7 +68,7 @@ export class AttendanceService {
       rec.events ? Promise.resolve(rec.events) : this.prisma.attendanceEvent.findMany({ where: { recordId: rec.id }, select: { type: true, at: true, source: true, method: true } }),
       this.prisma.clientVisit.findMany({ where: { employeeId: rec.employeeId, date: rec.date, status: 'APPROVED' } }),
     ]);
-    return computeDay(events, rec.checkIn, rec.checkIn ? rec.checkOut || now : null, visits, rules, manual, now);
+    return computeDay(events, rec.checkIn, rec.checkIn ? rec.checkOut || now : null, visits, { ...rules, coverLate: rules.lateCoverEvening && (rec.lateMinutes || 0) > 0 }, manual, now);
   }
 
   /**
@@ -83,11 +83,11 @@ export class AttendanceService {
     const open = !!r.checkIn && !r.checkOut;
     if (r.statusOverride) data.status = r.statusOverride;
     else if (d && !open) {
-      // Setting "late can be covered": came late but stayed on until a full day was worked = Present, not Late.
+      // Setting "late can be covered" (on by default): came late but stayed on until a full day was worked = Present, not Late.
       let late = r.lateMinutes > 0;
-      if (late && !d.halfDay && (await this.leave.setting('lateCoverEvening', false))) {
+      if (late && !d.halfDay) {
         const { rules } = await loadRules(this.prisma, r.employeeId);
-        if (d.workMinutes >= rules.minWorkMinutes) late = false;
+        if (rules.lateCoverEvening && d.workMinutes >= rules.minWorkMinutes) late = false;
       }
       data.status = d.halfDay ? 'HALF_DAY' : late ? 'LATE' : 'PRESENT';
     }
@@ -313,6 +313,35 @@ export class AttendanceService {
   async finalize(recordId: string, checkOut: Date) {
     await this.prisma.attendanceRecord.update({ where: { id: recordId }, data: { checkOut } });
     return this.recompute(recordId);
+  }
+
+  /**
+   * Closed days still marked Late although the worked hours (with the time stayed on) reached the full day. Days with a
+   * status set by an admin are left alone. `where` limits the employees.
+   */
+  async lateCovered(where: any) {
+    const rows = await this.prisma.attendanceRecord.findMany({
+      where: { status: 'LATE', statusOverride: null, lateMinutes: { gt: 0 }, checkIn: { not: null }, checkOut: { not: null }, employee: where },
+      include: { employee: { select: { name: true, employeeCode: true } } }, orderBy: [{ date: 'desc' }],
+    });
+    const rules = new Map<string, Rules>();
+    const out: { id: string; date: Date; name: string; employeeCode: string; checkIn: Date | null; checkOut: Date | null; lateMinutes: number; extraMinutes: number; workMinutes: number; overtimeMin: number }[] = [];
+    for (const r of rows) {
+      if (!rules.has(r.employeeId)) rules.set(r.employeeId, (await loadRules(this.prisma, r.employeeId)).rules);
+      const ru = rules.get(r.employeeId)!;
+      if (!ru.lateCoverEvening || r.workMinutes < ru.minWorkMinutes) continue;
+      // Extra hours that filled the full day are not overtime.
+      const madeUp = Math.min(r.extraMinutes, Math.max(0, ru.minWorkMinutes - (r.workMinutes - r.extraMinutes)));
+      out.push({ id: r.id, date: r.date, name: r.employee.name, employeeCode: r.employee.employeeCode, checkIn: r.checkIn, checkOut: r.checkOut, lateMinutes: r.lateMinutes, extraMinutes: r.extraMinutes, workMinutes: r.workMinutes, overtimeMin: Math.max(0, r.overtimeMin - madeUp) });
+    }
+    return out;
+  }
+
+  /** Marks the chosen days from lateCovered() Present. Hours and times are not changed. */
+  async applyLateCovered(where: any, ids: string[]) {
+    const days = (await this.lateCovered(where)).filter(d => ids.includes(d.id));
+    await this.prisma.$transaction(days.map(d => this.prisma.attendanceRecord.update({ where: { id: d.id }, data: { status: 'PRESENT', overtimeMin: d.overtimeMin } })));
+    return days;
   }
 
   // ---- Admin changes to a day (attendance calendar)
@@ -561,10 +590,12 @@ export class AttendanceService {
    * - no GPS / office WiFi report for `extraHoursGpsMinutes` (default 30): they end at the last report from the
    *   office (only the time the phone confirmed counts);
    * - the end time (setting extraHoursEndTime, default 20:00) or the next day: they end there at the latest.
+   *   Someone who came late can make up the time until midnight (setting lateCoverEvening).
    */
   @Cron('*/5 * * * *')
   async endExtraHours(now = new Date()) {
-    const endAt = hm(String(await this.leave.setting<any>('extraHoursEndTime', '20:00')) || '20:00');
+    const cover = (await this.leave.setting<any>('lateCoverEvening', true)) !== false;
+    const normalEnd = hm(String(await this.leave.setting<any>('extraHoursEndTime', '20:00')) || '20:00');
     const stale = (await this.gpsStaleMinutes()) * 60e3;
     const open = await this.prisma.attendanceRecord.findMany({
       where: { checkOut: { not: null }, date: { gte: new Date(+now - 3 * 864e5) }, events: { some: { type: 'EXTRA_IN' } } },
@@ -577,7 +608,8 @@ export class AttendanceService {
       if (!x) continue;
       const tz = r.employee.office?.timezone || 'Asia/Kolkata', l = localParts(now, tz);
       const day = r.date.toISOString().slice(0, 10);
-      const cutoff = zonedTime(day, l.date > day ? 23 * 60 + 59 : endAt, tz);
+      const endAt = cover && r.lateMinutes > 0 ? 1440 : normalEnd;
+      const cutoff = zonedTime(day, l.date > day ? Math.max(endAt, 23 * 60 + 59) : endAt, tz);
       let at: Date, note: string;
       if (x.leftAt) { at = x.leftAt; note = 'lost'; }
       else if (+now - +x.lastInside >= stale) { at = x.lastInside; note = 'no_location'; }

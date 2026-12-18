@@ -11,7 +11,7 @@
     "seed": "ts-node --transpile-only prisma/seed.ts",
     "test:leave": "ts-node test/leave-balance.spec.ts",
     "test:day": "ts-node test/day.spec.ts",
-    "test": "ts-node test/leave-balance.spec.ts && ts-node test/day.spec.ts && ts-node test/calendar-leaves.spec.ts"
+    "test": "ts-node test/leave-balance.spec.ts && ts-node test/day.spec.ts && ts-node test/calendar-leaves.spec.ts && ts-node test/late-cover.spec.ts"
   },
   "dependencies": {
     "@nestjs/common": "^10.4.0",

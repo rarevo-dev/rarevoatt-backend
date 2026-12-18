@@ -9,7 +9,7 @@ const req = (from: string, to: string, dates: string[] = [], kind = 'LEAVE') => 
 /** Days that show as leave, worked out the way the admin panel and the mobile app do (fromDate–toDate). */
 async function shown(month: string, leaves: any[]) {
   const none = { findMany: async () => [] };
-  const prisma: any = { attendanceRecord: none, holiday: none, companyEvent: none, leaveRequest: { findMany: async () => leaves } };
+  const prisma: any = { employee: { findUnique: async () => null }, setting: none, attendanceRecord: none, holiday: none, companyEvent: none, leaveRequest: { findMany: async () => leaves } };
   const res = JSON.parse(JSON.stringify(await calendarFor(prisma, 'e1', month)));
   const out: number[] = [];
   for (let n = 1; n <= 31; n++) {
