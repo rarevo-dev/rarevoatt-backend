@@ -181,6 +181,25 @@ export class AttendanceController {
   }
 
   /** 7 days of records for every employee in scope, for the weekly tracking grid. */
+  /** Attendance of every employee for a date range (month / year views): only the fields the grid needs. */
+  @Get('range')
+  async range(@User() u: Principal, @Query('from') f: string, @Query('to') t: string, @Query('departmentId') departmentId?: string) {
+    const ok = (d: any) => typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d);
+    if (!ok(f) || !ok(t) || f > t) throw new BadRequestException('Choose the dates');
+    const from = dateOnly(f), to = dateOnly(t);
+    if (+to - +from > 366 * 864e5) throw new BadRequestException('At most one year');
+    const [emps, holidays] = await Promise.all([
+      this.prisma.employee.findMany({
+        where: { active: true, ...employeeScope(u), departmentId: departmentId || undefined },
+        select: { id: true, name: true, employeeCode: true, photoUrl: true, department: { select: { name: true } }, shift: { select: { weeklyOffDays: true, minWorkMinutes: true } },
+          records: { where: { date: { gte: from, lte: to } }, select: { date: true, status: true, checkIn: true, checkOut: true, workMinutes: true, lateMinutes: true, wfh: true, leaveDeduct: true, extraMinutes: true } } },
+        orderBy: { name: 'asc' },
+      }),
+      this.prisma.holiday.findMany({ where: { date: { gte: from, lte: to } }, select: { date: true, name: true } }),
+    ]);
+    return { from, to, holidays, employees: emps.map(e => ({ id: e.id, name: e.name, employeeCode: e.employeeCode, photoUrl: e.photoUrl, department: e.department?.name, weeklyOffDays: e.shift?.weeklyOffDays ?? [0], minWorkMinutes: e.shift?.minWorkMinutes ?? 480, records: e.records })) };
+  }
+
   @Get('week')
   async week(@User() u: Principal, @Query('start') start: string, @Query('departmentId') departmentId?: string) {
     const from = dateOnly(start || localParts(new Date(), 'Asia/Kolkata').date);
