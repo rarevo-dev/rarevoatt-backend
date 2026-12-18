@@ -146,6 +146,6 @@ function setup(rec: any, settings: Record<string, any> = {}, other: any = {}) {
   const days3 = [wk(16, 452, 28, 'LATE'), wk(17, 163, 0, 'HALF_DAY'), wk(18, 462, 0, 'PRESENT')];
   const h = await week(days3);
   assert.deepEqual([h.totalWork, h.avgWork, h.days, h.lateDays, h.lateRemaining, h.overtime], [1077, 359, 3, 1, 28, 0]);
-  assert.equal((await week([...days3, wk(19, 540, 0, 'PRESENT')])).overtime, 60);
+  const w2 = await week([...days3, wk(19, 540, 0, 'PRESENT')]); assert.deepEqual([w2.overtime, w2.overtimePending], [0, 60]); // beyond 8 h waits for approval
   console.log('late cover: all checks passed');
 })().catch(e => { console.error(e); process.exit(1); });

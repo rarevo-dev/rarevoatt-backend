@@ -7,6 +7,11 @@ import { BadRequestException, Req } from '@nestjs/common';
 import { Request } from 'express';
 import { isIP } from 'net';
 import { clientIp, normBssid } from '../common/wifi';
+import { Prisma } from '@prisma/client';
+import { cleanDetection } from '../attendance/detection';
+
+/** Detection settings from a form: only valid ones; none = use the next level. */
+const detectionData = (b: any) => ('detection' in b ? { detection: Object.keys(cleanDetection(b.detection)).length ? (cleanDetection(b.detection) as any) : Prisma.DbNull } : {});
 
 /** Circle (radius) or square drawn on the building (metres from the centre to each side, at least 5 m). */
 function geoData(b: any) {
@@ -17,7 +22,7 @@ function geoData(b: any) {
     radiusM: square ? coverRadius({ shape: 'SQUARE', ...(sides as any) }) : +b.radiusM || 150 };
 }
 
-const officeData = (b: any) => ({ name: b.name, address: b.address, timezone: b.timezone, active: b.active });
+const officeData = (b: any) => ({ name: b.name, address: b.address, timezone: b.timezone, active: b.active, ...detectionData(b) });
 
 @Kind('admin') @Controller('offices')
 export class OfficesController {
@@ -109,7 +114,7 @@ export class OfficesController {
 export class ShiftsController {
   constructor(private prisma: PrismaService) {}
   private fields = ['name', 'officeId', 'officeOpen', 'officeClose', 'startTime', 'endTime', 'graceMinutes', 'lateAfterMinutes', 'breakMinutes', 'minWorkMinutes', 'halfDayMinutes', 'overtimeAfterMin', 'weeklyOffDays', 'exitDelayMinutes', 'breakPaid', 'maxExitMinutes', 'maxExitsPerDay', 'checkoutSelfie', 'allowManual', 'verifyMethod', 'autoArrivalTime'];
-  private pick(b: any) { return Object.fromEntries(Object.entries(b).filter(([k]) => this.fields.includes(k))) as any; }
+  private pick(b: any) { return { ...Object.fromEntries(Object.entries(b).filter(([k]) => this.fields.includes(k))), ...detectionData(b) } as any; }
   @Get() list() { return this.prisma.shift.findMany({ include: { office: { select: { name: true } }, _count: { select: { employees: true } } }, orderBy: { name: 'asc' } }); }
   @Post() async create(@User() u: Principal, @Body() b: any) { const s = await this.prisma.shift.create({ data: this.pick(b) }); await audit(this.prisma, u, 'shift.create', s.id); return s; }
   @Patch(':id') async update(@User() u: Principal, @Param('id') id: string, @Body() b: any) { const s = await this.prisma.shift.update({ where: { id }, data: this.pick(b) }); await audit(this.prisma, u, 'shift.update', id, b); return s; }

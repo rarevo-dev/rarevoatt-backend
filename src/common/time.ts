@@ -6,6 +6,23 @@ export function localParts(d: Date, tz: string) {
   return { date: `${p.year}-${p.month}-${p.day}`, minutes: (+p.hour % 24) * 60 + +p.minute, dow };
 }
 export const hm = (s: string) => { const [h, m] = s.split(':').map(Number); return h * 60 + m; };
+/**
+ * The working day a moment belongs to. Night shifts (end before start): the hours after midnight still belong to the
+ * day the shift started, with minutes counted on past 1440. Other shifts: the calendar day.
+ */
+export function workDay(d: Date, tz: string, shift?: { startTime: string; endTime: string } | null) {
+  const l = localParts(d, tz);
+  if (!shift) return l;
+  const start = hm(shift.startTime), end = hm(shift.endTime);
+  if (end > start || l.minutes >= end + (start - end) / 2) return l;
+  const p = new Date(Date.parse(l.date + 'T00:00:00Z') - 864e5);
+  return { date: p.toISOString().slice(0, 10), minutes: l.minutes + 1440, dow: p.getUTCDay() };
+}
+/** Shift start and end in minutes of its working day (a night shift ends after 1440). */
+export function shiftTimes(shift?: { startTime: string; endTime: string } | null) {
+  const start = shift ? hm(shift.startTime) : 9 * 60 + 30, end = shift ? hm(shift.endTime) : 18 * 60 + 30;
+  return { start, end: end <= start ? end + 1440 : end };
+}
 export const dateOnly = (s: string) => new Date(s + 'T00:00:00Z');
 
 export function haversineM(lat1: number, lon1: number, lat2: number, lon2: number) {

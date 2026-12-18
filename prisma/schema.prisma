@@ -109,20 +109,20 @@ model Department {
 }
 
 model Employee {
-  id               String               @id @default(uuid())
-  employeeCode     String               @unique // e.g. RVA0001
+  id               String                @id @default(uuid())
+  employeeCode     String                @unique // e.g. RVA0001
   name             String
   email            String?
   phone            String?
   designation      String?
   photoUrl         String?
-  active           Boolean              @default(true)
+  active           Boolean               @default(true)
   departmentId     String?
-  department       Department?          @relation(fields: [departmentId], references: [id])
+  department       Department?           @relation(fields: [departmentId], references: [id])
   officeId         String?
-  office           Office?              @relation(fields: [officeId], references: [id])
+  office           Office?               @relation(fields: [officeId], references: [id])
   shiftId          String?
-  shift            Shift?               @relation(fields: [shiftId], references: [id])
+  shift            Shift?                @relation(fields: [shiftId], references: [id])
   credential       EmployeeCredential?
   records          AttendanceRecord[]
   events           AttendanceEvent[]
@@ -130,6 +130,7 @@ model Employee {
   devices          DeviceRegistration[]
   notifications    Notification[]
   presences        Presence[]
+  exceptions       AttendanceException[]
   deviceEvents     DeviceEvent[]
   deviceRequests   DeviceRequest[]
   visits           ClientVisit[]
@@ -138,16 +139,16 @@ model Employee {
   leavePolicy      Json?
   /// Named leave policy this employee follows (null = the default policy). `leavePolicy` above changes it for them only.
   leavePolicyId    String?
-  leavePolicyRef   LeavePolicy?         @relation(fields: [leavePolicyId], references: [id], onDelete: SetNull)
+  leavePolicyRef   LeavePolicy?          @relation(fields: [leavePolicyId], references: [id], onDelete: SetNull)
   /// Per-employee attendance rules; a missing key uses the shift / company value (see attendance/rules.ts).
   /// { breakMinutes?, breakPaid?, maxExitMinutes?, maxExitsPerDay?, wfhMonthlyLimit? }
   attendanceRules  Json?
   leaveAdjustments LeaveAdjustment[]
   adminAccount     Admin? // admin-site login with a role, if given
   /// Special access: check in / out from anywhere (no office area or WiFi), with fingerprint / face / selfie.
-  anywhereAccess   Boolean              @default(false)
-  joinedAt         DateTime             @default(now())
-  createdAt        DateTime             @default(now())
+  anywhereAccess   Boolean               @default(false)
+  joinedAt         DateTime              @default(now())
+  createdAt        DateTime              @default(now())
 }
 
 model EmployeeCredential {
@@ -168,6 +169,7 @@ model Office {
   active    Boolean            @default(true)
   geofence  OfficeGeofence?
   wifis     OfficeWifi[]
+  detection Json? // detection settings of this office (src/attendance/detection.ts)
   employees Employee[]
   shifts    Shift[]
   admins    Admin[]            @relation("AdminOffices")
@@ -244,40 +246,45 @@ model Shift {
   allowManual      Boolean    @default(true)
   verifyMethod     String     @default("EITHER") // SELFIE | BIOMETRIC | EITHER
   autoArrivalTime  Boolean    @default(true) // use the geofence arrival time as check-in time
+  detection        Json? // overrides the office's detection settings
   employees        Employee[]
 }
 
 model AttendanceRecord {
-  id                String                 @id @default(uuid())
-  employeeId        String
-  employee          Employee               @relation(fields: [employeeId], references: [id], onDelete: Cascade)
-  officeId          String?
-  office            Office?                @relation(fields: [officeId], references: [id])
-  date              DateTime               @db.Date // office-local date
-  status            AttendanceStatus       @default(WORKING)
-  checkIn           DateTime?
-  checkOut          DateTime?
-  workMinutes       Int                    @default(0)
-  breakMinutes      Int                    @default(0)
-  lateMinutes       Int                    @default(0)
-  overtimeMin       Int                    @default(0)
-  visitMinutes      Int                    @default(0) // approved client visits away from the office (counted as work)
-  extraMinutes      Int                    @default(0) // came back after the shift ended
-  leaveDeduct       String? // absent day: LEAVE (one leave used) | LOP (loss of pay)
-  exitCount         Int                    @default(0) // times the employee left the office area during the shift
-  exitMinutes       Int                    @default(0) // minutes spent outside the office area during the shift
-  extraBreakMinutes Int                    @default(0) // break beyond the allowed break
-  shortHours        Boolean                @default(false) // worked less than the full-day minutes (but not a half day)
-  wfh               Boolean                @default(false) // worked from home (approved request), checked in from home
-  longExitAlertAt   DateTime? // last "out too long" alert for this day
-  statusOverride    AttendanceStatus? // status set by an admin; wins over the calculated one
-  adjustNote        String? // admin's note for the change
-  origStatus        AttendanceStatus? // status before the first admin change (to undo)
-  origLeaveDeduct   String? // leaveDeduct before the first admin change (to undo)
-  adminCreated      Boolean                @default(false) // record made by an admin change (undo deletes it)
-  adjustments       AttendanceAdjustment[]
-  verifyStatus      VerifyStatus?
-  events            AttendanceEvent[]
+  id                 String                 @id @default(uuid())
+  employeeId         String
+  employee           Employee               @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  officeId           String?
+  office             Office?                @relation(fields: [officeId], references: [id])
+  date               DateTime               @db.Date // office-local date
+  status             AttendanceStatus       @default(WORKING)
+  checkIn            DateTime?
+  checkOut           DateTime?
+  workMinutes        Int                    @default(0)
+  breakMinutes       Int                    @default(0)
+  lateMinutes        Int                    @default(0)
+  overtimeMin        Int                    @default(0)
+  visitMinutes       Int                    @default(0) // approved client visits away from the office (counted as work)
+  extraMinutes       Int                    @default(0) // came back after the shift ended
+  leaveDeduct        String? // absent day: LEAVE (one leave used) | LOP (loss of pay)
+  exitCount          Int                    @default(0) // times the employee left the office area during the shift
+  exitMinutes        Int                    @default(0) // minutes spent outside the office area during the shift
+  extraBreakMinutes  Int                    @default(0) // break beyond the allowed break
+  shortHours         Boolean                @default(false) // worked less than the full-day minutes (but not a half day)
+  wfh                Boolean                @default(false) // worked from home (approved request), checked in from home
+  longExitAlertAt    DateTime? // last "out too long" alert for this day
+  statusOverride     AttendanceStatus? // status set by an admin; wins over the calculated one
+  adjustNote         String? // admin's note for the change
+  origStatus         AttendanceStatus? // status before the first admin change (to undo)
+  origLeaveDeduct    String? // leaveDeduct before the first admin change (to undo)
+  adminCreated       Boolean                @default(false) // record made by an admin change (undo deletes it)
+  adjustments        AttendanceAdjustment[]
+  verifyStatus       VerifyStatus?
+  overtimeStatus     String? // admin's decision on time beyond the full day: APPROVED | REJECTED
+  overtimeDecidedMin Int? // minutes beyond the full day when it was decided
+  overtimeNote       String?
+  overtimeBy         String?
+  events             AttendanceEvent[]
 
   @@unique([employeeId, date])
   @@index([date])
@@ -299,25 +306,28 @@ model AttendanceAdjustment {
 }
 
 model AttendanceEvent {
-  id         String           @id @default(uuid())
-  recordId   String
-  record     AttendanceRecord @relation(fields: [recordId], references: [id], onDelete: Cascade)
-  employeeId String
-  employee   Employee         @relation(fields: [employeeId], references: [id], onDelete: Cascade)
-  type       EventType
-  at         DateTime         @default(now())
-  latitude   Float?
-  longitude  Float?
-  distanceM  Float?
-  verify     VerifyStatus
-  source     String           @default("app") // app | geofence | manual
-  method     String? // selfie | biometric | manual
-  arrivedAt  DateTime? // when the phone entered the office geofence
-  clientId   String?          @unique // idempotency key from device
-  offline    Boolean          @default(false) // captured without internet, sent later
-  wifi       String? // office WiFi matched at the punch: "bssid" | "ip" (null = not on office WiFi)
-  receivedAt DateTime         @default(now()) // when the server got it
-  photo      AttendancePhoto?
+  id          String           @id @default(uuid())
+  recordId    String
+  record      AttendanceRecord @relation(fields: [recordId], references: [id], onDelete: Cascade)
+  employeeId  String
+  employee    Employee         @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  type        EventType
+  at          DateTime         @default(now())
+  latitude    Float?
+  longitude   Float?
+  distanceM   Float?
+  verify      VerifyStatus
+  source      String           @default("app") // app | geofence | manual
+  method      String? // selfie | biometric | manual
+  arrivedAt   DateTime? // when the phone entered the office geofence
+  clientId    String?          @unique // idempotency key from device
+  offline     Boolean          @default(false) // captured without internet, sent later
+  accuracyM   Float? // GPS accuracy of the fix
+  confidence  String? // HIGH | MEDIUM | LOW: how sure an automatic entry / exit is
+  confirmedAt DateTime? // automatic return confirmed later with fingerprint / face / selfie
+  wifi        String? // office WiFi matched at the punch: "bssid" | "ip" (null = not on office WiFi)
+  receivedAt  DateTime         @default(now()) // when the server got it
+  photo       AttendancePhoto?
 }
 
 /// Where an employee is before check-in today: reached the office, verifying, checked in, or left.
@@ -338,11 +348,34 @@ model Presence {
   offline        Boolean   @default(false)
   zoneInside     Boolean? // last zone state reported after check-in
   zoneAt         DateTime? // last location report from the phone
+  pendingKind    String? // EXIT | ENTRY waiting to be confirmed
+  pendingAt      DateTime? // when it was first seen
+  zoneLat        Float? // last place reported (only the last one is kept)
+  zoneLng        Float?
+  zoneAccuracyM  Float?
   unknownAlertAt DateTime? // admins alerted that the phone stopped reporting
   updatedAt      DateTime  @updatedAt
 
   @@unique([employeeId, date])
   @@index([date])
+}
+
+/// Something uncertain about a day that an admin should look at. Never changes attendance by itself.
+model AttendanceException {
+  id         String    @id @default(uuid())
+  employeeId String
+  employee   Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  date       DateTime  @db.Date
+  kind       String // MOCK_LOCATION | LOCATION_JUMP | SIGNALS_CONFLICT | UNSURE_EXIT | NO_LOCATION_AT_END | RETURN_NOT_CONFIRMED | ARRIVED_NOT_CONFIRMED | LOCATION_OFF
+  detail     String
+  status     String    @default("OPEN") // OPEN | RESOLVED
+  note       String?
+  resolvedBy String?
+  resolvedAt DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@unique([employeeId, date, kind])
+  @@index([status, date])
 }
 
 model AttendancePhoto {
@@ -359,18 +392,18 @@ model AttendancePhoto {
 /// daysYear / carryForward / monthlyLimit / forAbsence are from the old per-type policy and are no longer used.
 /// A named leave policy (e.g. "Standard", "Senior", "Probation"). One is the default for employees without one.
 model LeavePolicy {
-  id           String     @id @default(uuid())
-  name         String     @unique
-  yearly       Float      @default(14)
-  monthly      Float? // added each month; null = yearly / 12
-  monthlyLimit Float? // most days usable in one month; null = no limit
-  carryForward Boolean    @default(true) // unused days move to the next month (the year still resets in January)
-  carryLimit   Float? // most days carried into the next month; null = no limit (the rest lapses)
-  allowNegative Boolean   @default(false) // leave beyond the balance is paid and the balance goes below 0 (recovered by later credits)
-  maxNegative  Float? // lowest balance allowed, e.g. 3 = down to -3; null = no limit. Beyond it: loss of pay
-  isDefault    Boolean    @default(false)
-  createdAt    DateTime   @default(now())
-  employees    Employee[]
+  id            String     @id @default(uuid())
+  name          String     @unique
+  yearly        Float      @default(14)
+  monthly       Float? // added each month; null = yearly / 12
+  monthlyLimit  Float? // most days usable in one month; null = no limit
+  carryForward  Boolean    @default(true) // unused days move to the next month (the year still resets in January)
+  carryLimit    Float? // most days carried into the next month; null = no limit (the rest lapses)
+  allowNegative Boolean    @default(false) // leave beyond the balance is paid and the balance goes below 0 (recovered by later credits)
+  maxNegative   Float? // lowest balance allowed, e.g. 3 = down to -3; null = no limit. Beyond it: loss of pay
+  isDefault     Boolean    @default(false)
+  createdAt     DateTime   @default(now())
+  employees     Employee[]
 }
 
 model LeaveType {
@@ -546,25 +579,25 @@ model Setting {
 }
 
 model ClientVisit {
-  id         String    @id @default(uuid())
-  employeeId String
-  employee   Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
-  date       DateTime  @db.Date
-  fromAt     DateTime
-  toAt       DateTime
-  client     String
-  purpose    String?
-  status     String    @default("PENDING") // PENDING | APPROVED | REJECTED
-  adminNote  String?
-  decidedBy  String?
-  decidedAt  DateTime?
+  id          String    @id @default(uuid())
+  employeeId  String
+  employee    Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  date        DateTime  @db.Date
+  fromAt      DateTime
+  toAt        DateTime
+  client      String
+  purpose     String?
+  status      String    @default("PENDING") // PENDING | APPROVED | REJECTED
+  adminNote   String?
+  decidedBy   String?
+  decidedAt   DateTime?
   // The visit took longer: the employee asks for a later end. Approved: toAt becomes extraTo, plannedTo keeps the first end.
   plannedTo   DateTime?
   extraTo     DateTime?
   extraStatus String? // PENDING | APPROVED | REJECTED
   extraReason String?
   extraNote   String?
-  createdAt  DateTime  @default(now())
+  createdAt   DateTime  @default(now())
 
   @@index([employeeId, date])
   @@index([status, createdAt])

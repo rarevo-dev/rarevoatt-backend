@@ -6,10 +6,11 @@ import { EventType } from '@prisma/client';
 import { PrismaService } from '../common/prisma.service';
 import { Kind, Principal, User, employeeScope } from '../common/auth.guard';
 import { AttendanceService, PresenceStage, UPLOAD_DIR, deviceTime } from './attendance.service';
-import { lateBalance, loadRules, overFullDay, resolveRules } from './rules';
+import { companyRules, lateBalance, loadRules, overtimeOf, resolveRules } from './rules';
+import { resolveDetection } from './detection';
 import { calendarLeaves } from '../leave/leave.service';
 import { WebAuthnService } from '../web/web.controller';
-import { dateOnly, localParts } from '../common/time';
+import { dateOnly, localParts, workDay } from '../common/time';
 import { audit } from '../common/audit';
 import { zoneForApp } from '../common/zone';
 import { Request } from 'express';
@@ -33,9 +34,7 @@ export function rangeFor(q: { range?: string; from?: string; to?: string }, tz =
 export class MyAttendanceController {
   constructor(private svc: AttendanceService, private prisma: PrismaService, private webauthn: WebAuthnService) {}
 
-  @Post('punch') @UseInterceptors(FileInterceptor('photo', { limits: { fileSize: 6 * 1024 * 1024 } }))
-  async punch(@User() u: Principal, @UploadedFile() photo: Express.Multer.File, @Body() b: any, @Req() req: Request) {
-    if (!['CHECK_IN', 'CHECK_OUT', 'BREAK_START', 'BREAK_END', 'EXTRA_IN', 'EXTRA_OUT'].includes(b.type)) throw new BadRequestException('Unknown attendance type');
+  private async checkPasskey(u: Principal, photo: any, b: any) {
     // Web app: "fingerprint / Face ID" must carry the passkey signature, checked here (the native app's OS check is trusted).
     if (b.method === 'biometric' && !photo && u.kind === 'employee' && u.deviceId && b.source !== 'geofence') {
       const dev = await this.prisma.deviceRegistration.findUnique({ where: { employeeId_deviceId: { employeeId: u.id, deviceId: u.deviceId } }, select: { platform: true } });
@@ -45,12 +44,32 @@ export class MyAttendanceController {
         await this.webauthn.verify(u, resp);
       }
     }
+  }
+
+  /** Confirms an automatic return ("you are back") with fingerprint / face / selfie. */
+  @Post('verify-return') @UseInterceptors(FileInterceptor('photo', { limits: { fileSize: 6 * 1024 * 1024 } }))
+  async verifyReturn(@User() u: Principal, @UploadedFile() photo: Express.Multer.File, @Body() b: any) {
+    await this.checkPasskey(u, photo, b || {});
+    return this.svc.verifyReturn(u.id, { photo, method: b?.method === 'biometric' ? 'biometric' : undefined });
+  }
+
+  /** The phone reports that its location is off or not allowed. */
+  @Post('location-problem')
+  locationProblem(@User() u: Principal, @Body() b: any) {
+    if (!['GPS_OFF', 'PERMISSION'].includes(b?.issue)) throw new BadRequestException('Unknown issue');
+    return this.svc.locationProblem(u.id, b.issue);
+  }
+
+  @Post('punch') @UseInterceptors(FileInterceptor('photo', { limits: { fileSize: 6 * 1024 * 1024 } }))
+  async punch(@User() u: Principal, @UploadedFile() photo: Express.Multer.File, @Body() b: any, @Req() req: Request) {
+    if (!['CHECK_IN', 'CHECK_OUT', 'BREAK_START', 'BREAK_END', 'EXTRA_IN', 'EXTRA_OUT'].includes(b.type)) throw new BadRequestException('Unknown attendance type');
+    await this.checkPasskey(u, photo, b);
     // Offline punches carry the capture time and the phone clock at send time, so a wrong phone clock is corrected.
     const offline = b.offline === 'true' || b.offline === true;
     const capturedAt = offline && b.capturedAt ? deviceTime(new Date(b.capturedAt), b.deviceNow ? new Date(b.deviceNow) : undefined) : undefined;
     if (capturedAt && isNaN(+capturedAt)) throw new BadRequestException('Invalid capture time');
     return this.svc.punch(u.id, { type: b.type as EventType, latitude: b.latitude != null ? +b.latitude : undefined, longitude: b.longitude != null ? +b.longitude : undefined, clientId: b.clientId, source: b.source === 'geofence' ? 'geofence' : 'app', photo, method: b.method === 'biometric' ? 'biometric' : b.method === 'selfie' ? 'selfie' : undefined, arrivedAt: b.arrivedAt ? new Date(b.arrivedAt) : undefined, at: capturedAt, offline: !!capturedAt,
-      ssid: typeof b.ssid === 'string' ? b.ssid.slice(0, 64) : undefined, bssid: typeof b.bssid === 'string' ? b.bssid.slice(0, 32) : undefined, ip: clientIp(req) });
+      ssid: typeof b.ssid === 'string' ? b.ssid.slice(0, 64) : undefined, bssid: typeof b.bssid === 'string' ? b.bssid.slice(0, 32) : undefined, ip: clientIp(req), accuracyM: b.accuracyM != null && !isNaN(+b.accuracyM) ? +b.accuracyM : undefined, mocked: b.mocked === 'true' || b.mocked === true });
   }
 
   /** Live presence before check-in: ARRIVED / VERIFYING / CANCELLED / LEFT. Sent by the app as it happens (or later if offline). */
@@ -73,7 +92,7 @@ export class MyAttendanceController {
     if (isNaN(+at)) throw new BadRequestException('Invalid time');
     const num = (v: any) => (v == null || v === '' || isNaN(+v) ? undefined : +v);
     return this.svc.zone(u.id, { at, latitude: num(b.latitude), longitude: num(b.longitude), inside: typeof b.inside === 'boolean' ? b.inside : undefined, offline, clientId: typeof b.clientId === 'string' ? b.clientId.slice(0, 100) : undefined,
-      bssid: typeof b.bssid === 'string' ? b.bssid.slice(0, 32) : undefined, ip: offline ? null : clientIp(req) });
+      bssid: typeof b.bssid === 'string' ? b.bssid.slice(0, 32) : undefined, ip: offline ? null : clientIp(req), accuracyM: num(b.accuracyM), mocked: b.mocked === true });
   }
 
   /** Is this phone on the office WiFi right now? The web app cannot read WiFi, so the server checks the internet IP. */
@@ -87,14 +106,18 @@ export class MyAttendanceController {
   async today(@User() u: Principal) {
     const e = await this.prisma.employee.findUniqueOrThrow({ where: { id: u.id }, include: { office: { include: { geofence: true } }, shift: true } });
     const tz = e.office?.timezone || 'Asia/Kolkata';
-    const date = dateOnly(localParts(new Date(), tz).date);
+    const date = dateOnly(workDay(new Date(), tz, e.shift).date);
     const [record, presence] = await Promise.all([
       this.prisma.attendanceRecord.findUnique({ where: { employeeId_date: { employeeId: u.id, date } }, include: { events: { orderBy: { at: 'asc' } } } }),
       this.prisma.presence.findUnique({ where: { employeeId_date: { employeeId: u.id, date } } }),
     ]);
     const [day, wfhReq, { rules }] = await Promise.all([record ? this.svc.dayNumbers(record) : null, this.svc.wfhOn(u.id, date), loadRules(this.prisma, u.id)]);
     // Geofence config for the device's native geofencing. wfhToday: check in / out from home today.
-    return { record, presence, day, rules, anywhere: e.anywhereAccess, wfhToday: !!wfhReq && rules.wfhRequiresCheckIn, serverTime: new Date(), office: e.office && { id: e.office.id, name: e.office.name, timezone: tz, ...(zoneForApp(e.office.geofence) || {}) }, shift: e.shift };
+    // date: the working day (night shifts go on after midnight). returnToConfirm: came back by itself, not confirmed yet.
+    const sessions = record ? await this.svc.sessions(record, e.shift, tz) : [];
+    const returnToConfirm = record?.events.filter(x => x.verify === 'UNVERIFIED' && (x.type === 'BREAK_END' || x.type === 'EXTRA_IN')).at(-1)?.at ?? null;
+    const overtime = record ? overtimeOf(record, rules) : null;
+    return { date: date.toISOString().slice(0, 10), sessions, returnToConfirm, overtime, detection: resolveDetection(e.office?.detection, e.shift?.detection), record, presence, day, rules, anywhere: e.anywhereAccess, wfhToday: !!wfhReq && rules.wfhRequiresCheckIn, serverTime: new Date(), office: e.office && { id: e.office.id, name: e.office.name, timezone: tz, ...(zoneForApp(e.office.geofence) || {}) }, shift: e.shift };
   }
 
   @Get('calendar')
@@ -121,7 +144,7 @@ export async function calendarFor(prisma: PrismaService, employeeId: string, mon
     prisma.companyEvent.findMany({ where: { date: { gte: from, lte: to } }, orderBy: { date: 'asc' } }),
     loadRules(prisma, employeeId),
   ]);
-  return { month: `${y}-${String(m).padStart(2, '0')}`, records: records.map(r => { const l = lateBalance(r, rules); return { ...r, lateMadeUp: l.madeUp, lateRemaining: l.remaining, overMinutes: overFullDay(r.workMinutes, rules) }; }), holidays, leaves: calendarLeaves(leaves, from, to), events };
+  return { month: `${y}-${String(m).padStart(2, '0')}`, records: records.map(r => { const l = lateBalance(r, rules); return { ...r, lateMadeUp: l.madeUp, lateRemaining: l.remaining, overMinutes: overtimeOf(r, rules).counted, overtime: overtimeOf(r, rules) }; }), holidays, leaves: calendarLeaves(leaves, from, to), events };
 }
 
 
@@ -137,7 +160,7 @@ export async function hoursFor(prisma: PrismaService, employeeId: string, period
   else if (p === 'week') { from = new Date(+ref - ((ref.getUTCDay() + 6) % 7) * 864e5); to = new Date(+from + 6 * 864e5); }
   else if (p === 'month') { from = new Date(Date.UTC(ref.getUTCFullYear(), ref.getUTCMonth(), 1)); to = new Date(Date.UTC(ref.getUTCFullYear(), ref.getUTCMonth() + 1, 0)); }
   else { from = new Date(Date.UTC(ref.getUTCFullYear(), 0, 1)); to = new Date(Date.UTC(ref.getUTCFullYear(), 11, 31)); }
-  const recs = await prisma.attendanceRecord.findMany({ where: { employeeId, date: { gte: from, lte: to } }, orderBy: { date: 'asc' }, select: { date: true, checkIn: true, checkOut: true, workMinutes: true, breakMinutes: true, lateMinutes: true, status: true } });
+  const recs = await prisma.attendanceRecord.findMany({ where: { employeeId, date: { gte: from, lte: to } }, orderBy: { date: 'asc' }, select: { date: true, checkIn: true, checkOut: true, workMinutes: true, breakMinutes: true, lateMinutes: true, status: true, overtimeStatus: true, overtimeDecidedMin: true } });
   const { rules } = await loadRules(prisma, employeeId);
   const now = Date.now();
   const office = (r: any) => (r.checkIn ? Math.max(0, Math.round(((r.checkOut ? +r.checkOut : now) - +r.checkIn) / 6e4)) : 0);
@@ -145,33 +168,32 @@ export async function hoursFor(prisma: PrismaService, employeeId: string, period
   const buckets: { key: string; label: string; work: number; office: number; days: number }[] = [];
   if (p === 'year') for (let m = 0; m < 12; m++) buckets.push({ key: `${from.getUTCFullYear()}-${String(m + 1).padStart(2, '0')}`, label: ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][m], work: 0, office: 0, days: 0 });
   else for (let t = +from; t <= +to; t += 864e5) { const d = new Date(t); buckets.push({ key: d.toISOString().slice(0, 10), label: p === 'week' ? ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][d.getUTCDay()] : String(d.getUTCDate()), work: 0, office: 0, days: 0 }); }
-  let totalWork = 0, totalOffice = 0, days = 0, late = 0, overtime = 0, breaks = 0, lateMinutes = 0, lateMadeUp = 0, lateRemaining = 0;
+  let totalWork = 0, totalOffice = 0, days = 0, late = 0, overtime = 0, overtimePending = 0, breaks = 0, lateMinutes = 0, lateMadeUp = 0, lateRemaining = 0;
   for (const r of recs) {
     const k = r.date.toISOString().slice(0, p === 'year' ? 7 : 10);
     const b = buckets.find(x => x.key === k);
     const w = work(r), o = office(r);
     if (b) { b.work += w; b.office += o; if (r.checkIn) b.days++; }
-    totalWork += w; totalOffice += o; breaks += r.breakMinutes || 0; overtime += overFullDay(w, rules);
+    totalWork += w; totalOffice += o; breaks += r.breakMinutes || 0; const ot = overtimeOf(r, rules); overtime += ot.counted; if (ot.status === 'PENDING') overtimePending += ot.minutes;
     if (r.checkIn) days++;
     if (r.status === 'LATE') late++;
     const l = lateBalance(r, rules); lateMinutes += l.late; lateMadeUp += l.madeUp; lateRemaining += l.remaining;
   }
-  return { period: p, from: from.toISOString().slice(0, 10), to: to.toISOString().slice(0, 10), totalWork, totalOffice, days, avgWork: days ? Math.round(totalWork / days) : 0, avgOffice: days ? Math.round(totalOffice / days) : 0, lateDays: late, lateMinutes, lateMadeUp, lateRemaining, overtime, breaks, buckets };
+  return { period: p, from: from.toISOString().slice(0, 10), to: to.toISOString().slice(0, 10), totalWork, totalOffice, days, avgWork: days ? Math.round(totalWork / days) : 0, avgOffice: days ? Math.round(totalOffice / days) : 0, lateDays: late, lateMinutes, lateMadeUp, lateRemaining, overtime, overtimePending, breaks, buckets };
 }
 
 /** Late time of a month for every employee: total, made up by staying on, still remaining, and the late days. */
 export async function lateMonthFor(prisma: PrismaService, where: any, month: string) {
   const [y, m] = month.split('-').map(Number);
   const from = new Date(Date.UTC(y, m - 1, 1)), to = new Date(Date.UTC(y, m, 0));
-  const [emps, settings] = await Promise.all([
+  const [emps, company] = await Promise.all([
     prisma.employee.findMany({
       where: { active: true, ...where }, orderBy: { name: 'asc' },
       select: { id: true, name: true, employeeCode: true, attendanceRules: true, shift: true,
         records: { where: { date: { gte: from, lte: to }, lateMinutes: { gt: 0 } }, orderBy: { date: 'asc' }, select: { date: true, status: true, checkIn: true, checkOut: true, workMinutes: true, lateMinutes: true } } },
     }),
-    prisma.setting.findMany({ where: { key: 'lateCoverEvening' } }),
+    companyRules(prisma),
   ]);
-  const company = Object.fromEntries(settings.map(s => [s.key, s.value as any]));
   return { month, employees: emps.map(e => {
     const { rules } = resolveRules(e.shift, company, e.attendanceRules);
     const days = e.records.map(r => ({ date: r.date, checkIn: r.checkIn, checkOut: r.checkOut, workMinutes: r.workMinutes, ...lateBalance(r, rules) })).filter(d => d.late > 0);
@@ -187,21 +209,24 @@ export class AttendanceController {
 
   @Get('live')
   async live(@User() u: Principal) {
-    const today = dateOnly(localParts(new Date(), 'Asia/Kolkata').date);
+    const now = new Date(), today = dateOnly(localParts(now, 'Asia/Kolkata').date), days = { in: [today, new Date(+today - 864e5)] }; // night shifts: yesterday's day goes on
     const emps = await this.prisma.employee.findMany({
       where: { active: true, ...employeeScope(u) },
       include: {
-        office: { select: { name: true } }, department: { select: { id: true, name: true } },
-        shift: { select: { startTime: true, endTime: true, minWorkMinutes: true, weeklyOffDays: true, verifyMethod: true, breakMinutes: true } },
-        records: { where: { date: today }, include: { events: { orderBy: { at: 'asc' }, select: { id: true, type: true, at: true, verify: true, distanceM: true, method: true, source: true, arrivedAt: true, offline: true, receivedAt: true, wifi: true, photo: { select: { id: true, deleted: true } } } } } },
-        presences: { where: { date: today }, select: { stage: true, method: true, arrivedAt: true, stageAt: true, leftAt: true, distanceM: true, offline: true, zoneAt: true, zoneInside: true } },
+        office: { select: { name: true, timezone: true } }, department: { select: { id: true, name: true } },
+        shift: { select: { startTime: true, endTime: true, minWorkMinutes: true, weeklyOffDays: true, verifyMethod: true, breakMinutes: true, exitDelayMinutes: true } },
+        records: { where: { date: days }, include: { events: { orderBy: { at: 'asc' }, select: { id: true, type: true, at: true, verify: true, distanceM: true, method: true, source: true, arrivedAt: true, offline: true, receivedAt: true, wifi: true, confidence: true, photo: { select: { id: true, deleted: true } } } } } },
+        presences: { where: { date: days }, select: { date: true, stage: true, method: true, arrivedAt: true, stageAt: true, leftAt: true, distanceM: true, offline: true, zoneAt: true, zoneInside: true } },
       },
       orderBy: { name: 'asc' },
     });
+    const open = await this.prisma.attendanceException.groupBy({ by: ['employeeId'], where: { status: 'OPEN', date: days }, _count: true });
     return Promise.all(emps.map(async e => {
-      const record = e.records[0] || null;
+      const tz = e.office?.timezone || 'Asia/Kolkata', today_ = workDay(now, tz, e.shift).date, isDay = (x: { date: Date }) => x.date.toISOString().slice(0, 10) === today_;
+      const record = e.records.find(isDay) || null;
       const day = record?.checkIn ? await this.svc.dayNumbers({ ...record, employeeId: e.id, events: record.events.map(x => ({ type: x.type, at: x.at, source: x.source, method: x.method })) }) : null;
-      return { id: e.id, name: e.name, employeeCode: e.employeeCode, photoUrl: e.photoUrl, designation: e.designation, office: e.office?.name, department: e.department, shift: e.shift, record, presence: e.presences[0] || null, day };
+      return { id: e.id, name: e.name, employeeCode: e.employeeCode, photoUrl: e.photoUrl, designation: e.designation, office: e.office?.name, department: e.department, shift: e.shift, record, presence: e.presences.find(isDay) || null, day, toCheck: open.find(x => x.employeeId === e.id)?._count ?? 0,
+        sessions: record ? await this.svc.sessions({ ...record, employeeId: e.id }, e.shift, tz, now) : [] };
     }));
   }
 
@@ -217,19 +242,18 @@ export class AttendanceController {
       this.prisma.employee.findMany({
         where: { active: true, ...employeeScope(u), departmentId: departmentId || undefined },
         select: { id: true, name: true, employeeCode: true, photoUrl: true, department: { select: { name: true } }, shift: true, attendanceRules: true,
-          records: { where: { date: { gte: from, lte: to } }, select: { date: true, status: true, checkIn: true, checkOut: true, workMinutes: true, lateMinutes: true, wfh: true, leaveDeduct: true, extraMinutes: true } } },
+          records: { where: { date: { gte: from, lte: to } }, select: { date: true, status: true, checkIn: true, checkOut: true, workMinutes: true, lateMinutes: true, wfh: true, leaveDeduct: true, extraMinutes: true, overtimeStatus: true, overtimeDecidedMin: true } } },
         orderBy: { name: 'asc' },
       }),
       this.prisma.holiday.findMany({ where: { date: { gte: from, lte: to } }, select: { date: true, name: true } }),
     ]);
     // Approved leave days, also those still to come (only the chosen dates).
     const leaves = calendarLeaves(await this.prisma.leaveRequest.findMany({ where: { employeeId: { in: emps.map(e => e.id) }, status: 'APPROVED', kind: { not: 'WFH' }, fromDate: { lte: to }, toDate: { gte: from } }, select: { employeeId: true, dates: true, fromDate: true, toDate: true } }), from, to);
-    const cover = await this.prisma.setting.findMany({ where: { key: 'lateCoverEvening' } });
-    const company = Object.fromEntries(cover.map(s => [s.key, s.value as any]));
+    const company = await companyRules(this.prisma);
     const leaveDates = new Map<string, string[]>();
     for (const l of leaves) leaveDates.set(l.employeeId, [...(leaveDates.get(l.employeeId) || []), l.fromDate.toISOString().slice(0, 10)]);
     return { from, to, holidays, employees: emps.map(e => ({ leaveDates: leaveDates.get(e.id) || [], id: e.id, name: e.name, employeeCode: e.employeeCode, photoUrl: e.photoUrl, department: e.department?.name, weeklyOffDays: e.shift?.weeklyOffDays ?? [0], minWorkMinutes: e.shift?.minWorkMinutes ?? 480,
-      records: e.records.map(r => ({ ...r, lateRemaining: lateBalance(r, resolveRules(e.shift, company, e.attendanceRules).rules).remaining })) })) };
+      records: e.records.map(r => { const { rules } = resolveRules(e.shift, company, e.attendanceRules), o = overtimeOf(r, rules); return { ...r, lateRemaining: lateBalance(r, rules).remaining, overMinutes: o.counted, overPending: o.status === 'PENDING' ? o.minutes : 0 }; }) })) };
   }
 
   @Get('week')
@@ -339,6 +363,12 @@ export class AttendanceController {
   private async scoped(u: Principal, employeeId: string) {
     if (!(await this.prisma.employee.findFirst({ where: { id: employeeId, ...employeeScope(u) } }))) throw new NotFoundException();
   }
+  /** Every admin correction needs a reason; it is kept in the audit log. */
+  private static reason(v: any) {
+    const s = typeof v === 'string' ? v.trim().slice(0, 300) : '';
+    if (s.length < 3) throw new BadRequestException('Write the reason for this change');
+    return s;
+  }
   private static STATUSES = ['PRESENT', 'HALF_DAY', 'ABSENT', 'WFH', 'LEAVE'];
   private static okDate = (d: any) => typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d);
 
@@ -348,10 +378,10 @@ export class AttendanceController {
     await this.scoped(u, id);
     if (!AttendanceController.okDate(date)) throw new BadRequestException('Invalid date');
     const e = await this.prisma.employee.findUniqueOrThrow({ where: { id }, include: { shift: true, office: true } });
-    const record = await this.prisma.attendanceRecord.findUnique({ where: { employeeId_date: { employeeId: id, date: dateOnly(date) } }, include: { events: { orderBy: { at: 'asc' }, select: { id: true, type: true, at: true, source: true, method: true, verify: true } }, adjustments: { orderBy: { fromAt: 'asc' } } } });
+    const record = await this.prisma.attendanceRecord.findUnique({ where: { employeeId_date: { employeeId: id, date: dateOnly(date) } }, include: { events: { orderBy: { at: 'asc' }, select: { id: true, type: true, at: true, source: true, method: true, verify: true, confidence: true, confirmedAt: true } }, adjustments: { orderBy: { fromAt: 'asc' } } } });
     // When the phone reached / left the office area that day (before check-in), shown as a placeholder.
     const presence = await this.prisma.presence.findUnique({ where: { employeeId_date: { employeeId: id, date: dateOnly(date) } }, select: { stage: true, arrivedAt: true, leftAt: true } });
-    return { date, record, presence, day: record ? await this.svc.dayNumbers(record) : null, shift: e.shift, timezone: e.office?.timezone || 'Asia/Kolkata' };
+    return { date, record, presence, day: record ? await this.svc.dayNumbers(record) : null, sessions: record ? await this.svc.sessions(record, e.shift, e.office?.timezone || 'Asia/Kolkata') : [], shift: e.shift, timezone: e.office?.timezone || 'Asia/Kolkata' };
   }
 
   /** Every employee's late time in a month ("YYYY-MM"). */
@@ -380,7 +410,7 @@ export class AttendanceController {
     await this.scoped(u, b.employeeId);
     if (!Array.isArray(b.dates) || !b.dates.length || b.dates.length > 62 || !b.dates.every(AttendanceController.okDate)) throw new BadRequestException('Choose the days');
     if (!AttendanceController.STATUSES.includes(b.status)) throw new BadRequestException('Unknown status');
-    const r = await this.svc.adjustDays(u.id, b.employeeId, b.dates, b.status as any, { fullDay: !!b.fullDay, note: typeof b.note === 'string' ? b.note.slice(0, 300) : undefined });
+    const r = await this.svc.adjustDays(u.id, b.employeeId, b.dates, b.status as any, { fullDay: !!b.fullDay, note: AttendanceController.reason(b.note) });
     await audit(this.prisma, u, 'attendance.adjust', b.employeeId, b);
     return r;
   }
@@ -390,7 +420,7 @@ export class AttendanceController {
   async adjustHours(@User() u: Principal, @Body() b: { employeeId: string; date: string; ranges: { from: string; to: string }[]; note?: string }) {
     await this.scoped(u, b.employeeId);
     if (!AttendanceController.okDate(b.date) || !Array.isArray(b.ranges)) throw new BadRequestException('Choose the hours');
-    const r = await this.svc.addWorkedTime(u.id, b.employeeId, b.date, b.ranges.slice(0, 48), typeof b.note === 'string' ? b.note.slice(0, 300) : undefined);
+    const r = await this.svc.addWorkedTime(u.id, b.employeeId, b.date, b.ranges.slice(0, 48), AttendanceController.reason(b.note));
     await audit(this.prisma, u, 'attendance.adjust_hours', b.employeeId, b);
     return r;
   }
@@ -441,7 +471,8 @@ export class AttendanceController {
 
   /** Manual check-in/out by an admin (fallback). */
   @Post('manual')
-  async manual(@User() u: Principal, @Body() b: { employeeId: string; type: EventType; at?: string }) {
+  async manual(@User() u: Principal, @Body() b: { employeeId: string; type: EventType; at?: string; note?: string }) {
+    AttendanceController.reason(b.note);
     if (!(await this.prisma.employee.findFirst({ where: { id: b.employeeId, ...employeeScope(u) } }))) throw new NotFoundException();
     const r = await this.svc.punch(b.employeeId, { type: b.type, source: 'manual', at: b.at ? new Date(b.at) : undefined });
     await audit(this.prisma, u, 'attendance.manual', b.employeeId, b);

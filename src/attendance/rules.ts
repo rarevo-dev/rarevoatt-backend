@@ -17,7 +17,7 @@ export interface DayRules {
   overtimeAfterMin: number;
   coverLate?: boolean;           // late day: after-hours time first fills the full day, only the rest is overtime
 }
-export interface Rules extends DayRules { lateCoverEvening: boolean; wfhMonthlyLimit: number | null; wfhRequiresCheckIn: boolean }
+export interface Rules extends DayRules { overtimeApproval: boolean; overtimeApprovalFrom: string; overtimeMinMinutes: number; lateCoverEvening: boolean; wfhMonthlyLimit: number | null; wfhRequiresCheckIn: boolean }
 export type RulesOverride = Partial<Pick<Rules, 'breakMinutes' | 'breakPaid' | 'maxExitMinutes' | 'maxExitsPerDay' | 'wfhMonthlyLimit'>>;
 
 const int = (v: any, max = 1440) => (v === null || v === '' ? null : Number.isFinite(+v) && +v >= 0 ? Math.min(max, Math.round(+v)) : undefined);
@@ -36,25 +36,31 @@ export function cleanRules(b: any): RulesOverride {
 
 type ShiftLike = { breakMinutes: number; breakPaid: boolean; maxExitMinutes: number | null; maxExitsPerDay: number | null; exitDelayMinutes: number; minWorkMinutes: number; halfDayMinutes: number; overtimeAfterMin: number } | null | undefined;
 
-export function resolveRules(shift: ShiftLike, company: { wfhMonthlyLimit?: any; wfhRequiresCheckIn?: any; exitIsCheckout?: any; lateCoverEvening?: any }, override: any): { rules: Rules; base: Rules; override: RulesOverride } {
+export function resolveRules(shift: ShiftLike, company: { wfhMonthlyLimit?: any; wfhRequiresCheckIn?: any; exitIsCheckout?: any; lateCoverEvening?: any; overtimeApproval?: any; overtimeApprovalFrom?: any; overtimeMinMinutes?: any }, override: any): { rules: Rules; base: Rules; override: RulesOverride } {
   const base: Rules = {
     breakMinutes: shift?.breakMinutes ?? 60, breakPaid: shift?.breakPaid ?? true,
     maxExitMinutes: shift ? shift.maxExitMinutes : 30, maxExitsPerDay: shift?.maxExitsPerDay ?? null,
     exitGraceMinutes: shift?.exitDelayMinutes ?? 15,
     minWorkMinutes: shift?.minWorkMinutes ?? 480, halfDayMinutes: shift?.halfDayMinutes ?? 240, overtimeAfterMin: shift?.overtimeAfterMin ?? 540,
     wfhMonthlyLimit: int(company.wfhMonthlyLimit, 31) ?? null, wfhRequiresCheckIn: company.wfhRequiresCheckIn !== false, exitIsCheckout: company.exitIsCheckout !== false, lateCoverEvening: company.lateCoverEvening !== false,
+    overtimeApproval: company.overtimeApproval !== false, overtimeApprovalFrom: String(company.overtimeApprovalFrom || '2026-12-19'), overtimeMinMinutes: int(company.overtimeMinMinutes) ?? 15,
   };
   const o = cleanRules(override);
   return { rules: { ...base, ...o }, base, override: o };
 }
 
+const COMPANY_KEYS = ['wfhMonthlyLimit', 'wfhRequiresCheckIn', 'exitIsCheckout', 'lateCoverEvening', 'overtimeApproval', 'overtimeApprovalFrom', 'overtimeMinMinutes'];
+/** Company-wide rule settings, for resolveRules(). */
+export async function companyRules(prisma: Pick<PrismaClient, 'setting'>) {
+  return Object.fromEntries((await prisma.setting.findMany({ where: { key: { in: COMPANY_KEYS } } })).map(s => [s.key, s.value as any]));
+}
+
 /** Rules for one employee, read from the database. */
 export async function loadRules(prisma: Pick<PrismaClient, 'employee' | 'setting'>, employeeId: string) {
-  const [e, settings] = await Promise.all([
+  const [e, company] = await Promise.all([
     prisma.employee.findUnique({ where: { id: employeeId }, select: { attendanceRules: true, shift: true } }),
-    prisma.setting.findMany({ where: { key: { in: ['wfhMonthlyLimit', 'wfhRequiresCheckIn', 'exitIsCheckout', 'lateCoverEvening'] } } }),
+    companyRules(prisma),
   ]);
-  const company = Object.fromEntries(settings.map(s => [s.key, s.value as any]));
   return resolveRules(e?.shift, company, e?.attendanceRules);
 }
 
@@ -70,6 +76,19 @@ export function lateBalance(r: { lateMinutes: number; workMinutes: number; statu
 
 /** Time worked beyond the full day (8/8 +1h). Read from the worked hours, so days saved under older rules are right too. */
 export const overFullDay = (workMinutes: number, rules: Pick<DayRules, 'minWorkMinutes'>) => Math.max(0, workMinutes - rules.minWorkMinutes);
+
+/**
+ * Time beyond the full day and whether it counts. With approval on (setting overtimeApproval, from its start date), it
+ * waits for the admin unless it is only a few minutes (overtimeMinMinutes). Time that fills the full day is never in
+ * here: it always counts. Decided, then more was worked: the admin is asked again.
+ */
+export function overtimeOf(r: { date: Date; checkOut: Date | null; workMinutes: number; overtimeStatus?: string | null; overtimeDecidedMin?: number | null }, rules: Pick<Rules, 'minWorkMinutes' | 'overtimeApproval' | 'overtimeApprovalFrom' | 'overtimeMinMinutes'>) {
+  const minutes = overFullDay(r.workMinutes, rules);
+  if (!minutes || !rules.overtimeApproval || minutes < rules.overtimeMinMinutes || r.date.toISOString().slice(0, 10) < rules.overtimeApprovalFrom) return { minutes, counted: minutes, status: null };
+  const decided = r.overtimeStatus && minutes <= (r.overtimeDecidedMin ?? 0) + 5;
+  const status = decided ? (r.overtimeStatus as 'APPROVED' | 'REJECTED') : 'PENDING' as const;
+  return { minutes, counted: status === 'APPROVED' ? minutes : 0, status };
+}
 
 export interface DayEvent { type: string; at: Date; source?: string | null; method?: string | null }
 export interface Exit { out: Date; back: Date | null; minutes: number; visit: boolean; visitMinutes?: number }

@@ -6,11 +6,12 @@ import { randomUUID } from 'crypto';
 import { AttendanceStatus, EventType, VerifyStatus } from '@prisma/client';
 import { PrismaService } from '../common/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
-import { dateOnly, haversineM, hm, localParts, zonedTime } from '../common/time';
+import { dateOnly, haversineM, hm, localParts, shiftTimes, workDay, zonedTime } from '../common/time';
 import { inZone, outsideBy } from '../common/zone';
 import { normBssid, wifiMatch } from '../common/wifi';
 import { LeaveService } from '../leave/leave.service';
 import { audit } from '../common/audit';
+import { confidenceOf, resolveDetection, sessionsOf } from './detection';
 import { computeDay, loadRules, overFullDay, Rules } from './rules';
 
 export const UPLOAD_DIR = process.env.UPLOAD_DIR || path.resolve('uploads');
@@ -23,10 +24,11 @@ export interface PunchInput {
   ssid?: string; bssid?: string; ip?: string | null;
   /** Captured without internet and sent later; `at` is the (clock-corrected) capture time. */
   offline?: boolean;
+  accuracyM?: number; mocked?: boolean;
 }
 
 export type PresenceStage = 'ARRIVED' | 'VERIFYING' | 'CANCELLED' | 'LEFT';
-export interface ZoneInput { at: Date; latitude?: number; longitude?: number; inside?: boolean; offline?: boolean; clientId?: string; bssid?: string; ip?: string | null }
+export interface ZoneInput { at: Date; latitude?: number; longitude?: number; inside?: boolean; offline?: boolean; clientId?: string; bssid?: string; ip?: string | null; accuracyM?: number; mocked?: boolean; /** already waited for (confirmPending) */ confirmed?: 'sure' | 'unsure' }
 export interface PresenceInput { stage: PresenceStage; at: Date; latitude?: number; longitude?: number; method?: 'selfie' | 'biometric'; offline?: boolean }
 
 /** Max age of an offline punch/arrival the server still accepts. */
@@ -155,7 +157,7 @@ export class AttendanceService implements OnApplicationBootstrap {
     }
     const punchAt = inp.at || new Date();
     let now = punchAt;
-    const punchDate = dateOnly(localParts(punchAt, tz).date);
+    const punchDate = dateOnly(workDay(punchAt, tz, shift).date);
     // Auto arrival time: use the moment the phone entered the office as the check-in time.
     // Prefer the arrival the server recorded (reported when it happened); old app versions send it with the punch.
     let presence = inp.type === 'CHECK_IN' ? await this.prisma.presence.findUnique({ where: { employeeId_date: { employeeId, date: punchDate } } }) : null;
@@ -166,19 +168,17 @@ export class AttendanceService implements OnApplicationBootstrap {
       const age = arrival ? +punchAt - +arrival : -1;
       if (arrival && age > 0 && age < maxAge) now = arrival;
     }
-    let local = localParts(now, tz);
+    let local = workDay(now, tz, shift);
     let date = dateOnly(local.date);
     // Approved work from home today (and the company asks WFH days to check in): check in / out from anywhere.
     const wfh = inp.source !== 'manual' && inp.source !== 'geofence' && !!(await this.wfhOn(employeeId, punchDate)) && (await loadRules(this.prisma, employeeId)).rules.wfhRequiresCheckIn;
-    if (wfh && now !== punchAt) { now = punchAt; local = localParts(now, tz); date = dateOnly(local.date); } // no office arrival time at home
+    if (wfh && now !== punchAt) { now = punchAt; local = workDay(now, tz, shift); date = dateOnly(local.date); } // no office arrival time at home
 
     // Automatic check-out: the phone left the office area after the shift ended. No fingerprint/selfie,
     // and the phone is just outside the area by definition.
     const auto = inp.type === 'CHECK_OUT' && inp.source === 'geofence';
     if (auto) {
-      const end = shift ? hm(shift.endTime) : 18 * 60 + 30, start = shift ? hm(shift.startTime) : 9 * 60 + 30;
-      const overnight = end <= start;
-      if (!overnight && local.minutes < end) throw new BadRequestException('Automatic check-out is only allowed after the shift ends');
+      if (local.minutes < shiftTimes(shift).end) throw new BadRequestException('Automatic check-out is only allowed after the shift ends');
     }
 
     // Location verification
@@ -260,9 +260,11 @@ export class AttendanceService implements OnApplicationBootstrap {
       stopNote = 'outside';
     }
     const event = await this.prisma.attendanceEvent.create({
-      data: { recordId: record.id, employeeId, type: inp.type, at: now, method: stopNote || (inp.source === 'manual' ? 'manual' : auto ? 'auto' : inp.method), arrivedAt: now !== punchAt && !stopNote ? now : inp.arrivedAt, latitude: inp.latitude, longitude: inp.longitude, distanceM, verify, source: wfh ? 'wfh' : anywhere ? 'anywhere' : inp.source || 'app', clientId: inp.clientId, offline: !!inp.offline, wifi },
+      data: { recordId: record.id, employeeId, type: inp.type, at: now, method: stopNote || (inp.source === 'manual' ? 'manual' : auto ? 'auto' : inp.method), arrivedAt: now !== punchAt && !stopNote ? now : inp.arrivedAt, latitude: inp.latitude, longitude: inp.longitude, distanceM, accuracyM: inp.accuracyM, confidence: inp.source === 'manual' ? null : confidenceOf({ inside: !auto, outM: inp.latitude == null || inp.longitude == null ? null : outsideBy(e.office.geofence, inp.latitude, inp.longitude), accuracyM: inp.accuracyM, onWifi: !!wifi }), verify, source: wfh ? 'wfh' : anywhere ? 'anywhere' : inp.source || 'app', clientId: inp.clientId, offline: !!inp.offline, wifi },
     });
     if (inp.photo) await this.savePhoto(event.id, inp.photo);
+    if (inp.mocked) await this.flag(employeeId, record.date, 'MOCK_LOCATION', `${inp.type.replace('_', ' ').toLowerCase()} at ${new Intl.DateTimeFormat('en-IN', { timeZone: tz, hour: '2-digit', minute: '2-digit' }).format(now)} with a fake-location app on.`);
+    if (inp.type === 'CHECK_IN') await this.clearFlag(employeeId, date, 'ARRIVED_NOT_CONFIRMED');
 
     if (inp.type === 'CHECK_IN') {
       presence = await this.prisma.presence.upsert({
@@ -303,7 +305,7 @@ export class AttendanceService implements OnApplicationBootstrap {
     if (age > OFFLINE_MAX_MS) throw new BadRequestException('Too old to sync');
     if (age < -2 * 60e3) throw new BadRequestException('Time is in the future. Check the phone date and time.');
     if (age < 0) inp.at = new Date();
-    const date = dateOnly(localParts(inp.at, e.office.timezone).date);
+    const date = dateOnly(workDay(inp.at, e.office.timezone, e.shift).date);
     const geo = e.office.geofence;
     const distanceM = geo && inp.latitude != null && inp.longitude != null ? haversineM(inp.latitude, inp.longitude, geo.latitude, geo.longitude) : null;
     const where = { employeeId_date: { employeeId, date } };
@@ -541,6 +543,8 @@ export class AttendanceService implements OnApplicationBootstrap {
    *  - left after the shift -> automatic check-out
    *  - checked out during the shift, left and came back before it ends -> checked in again (no new verification)
    *  - back after check-out and after the shift -> extra hours start; leaving again ends them
+   * Just outside the area, leaving waits exitConfirmMinutes (office detection settings) and is dropped when the phone is
+   * seen inside again; the first moment outside is the time that counts. The same for returning (entryConfirmMinutes).
    * Before check-in it is the same as presence (arrived / left).
    */
   async zone(employeeId: string, inp: ZoneInput) {
@@ -553,7 +557,9 @@ export class AttendanceService implements OnApplicationBootstrap {
     if (age < -2 * 60e3) throw new BadRequestException('Time is in the future. Check the phone date and time.');
     if (age < 0) inp.at = new Date();
     if (inp.clientId && await this.prisma.attendanceEvent.findUnique({ where: { clientId: inp.clientId } })) return { action: 'duplicate' };
-    const tz = e.office.timezone, local = localParts(inp.at, tz), date = dateOnly(local.date);
+    const tz = e.office.timezone, det = resolveDetection(e.office.detection, e.shift?.detection);
+    let local = workDay(inp.at, tz, e.shift);
+    const date = dateOnly(local.date);
     // The server checks the area itself. GPS drifts at the edge: inside = within 15 m, left = more than 30 m out.
     const hasLoc = inp.latitude != null && inp.longitude != null;
     const out = hasLoc ? outsideBy(geo, inp.latitude!, inp.longitude!) : null;
@@ -562,6 +568,12 @@ export class AttendanceService implements OnApplicationBootstrap {
     const insideNow = onWifi || (out != null ? out <= 15 : inp.inside === true);
     const leaving = !onWifi && (out != null ? out > 30 : inp.inside === false);
     if (e.anywhereAccess) return { action: 'anywhere' }; // special access: the office area does not matter
+    const clock = (d: Date) => new Intl.DateTimeFormat('en-IN', { timeZone: tz, hour: '2-digit', minute: '2-digit' }).format(d);
+    // A fake-location app proves nothing about where the phone is: attendance stays as it is and the admin checks.
+    if (inp.mocked) { await this.flag(employeeId, date, 'MOCK_LOCATION', `Fake-location app on at ${clock(inp.at)}. Entries and exits are not recorded while it is on.`); return { action: 'mock' }; }
+    // Too inexact to prove leaving (indoors, tunnels): change nothing, the next report decides.
+    if (leaving && out != null && inp.accuracyM != null && inp.accuracyM > det.maxAccuracyM && out <= inp.accuracyM) return { action: 'uncertain', retryMinutes: det.retryMinutes };
+    if (onWifi && out != null && out > 500 && inp.accuracyM != null && inp.accuracyM <= 100) await this.flag(employeeId, date, 'SIGNALS_CONFLICT', `Office WiFi at ${clock(inp.at)} but GPS ${Math.round(out)} m away.`);
     const rec = await this.prisma.attendanceRecord.findUnique({ where: { employeeId_date: { employeeId, date } }, include: { events: { orderBy: { at: 'asc' } } } });
     if (!rec?.checkIn) {
       if (insideNow || leaving) await this.presence(employeeId, { stage: insideNow ? 'ARRIVED' : 'LEFT', at: inp.at, latitude: inp.latitude, longitude: inp.longitude, offline: inp.offline });
@@ -569,23 +581,50 @@ export class AttendanceService implements OnApplicationBootstrap {
     }
     if (rec.wfh) return { action: 'wfh' }; // working from home: the office area does not matter today
     const before = await this.prisma.presence.findUnique({ where: { employeeId_date: { employeeId, date } } }); // the report before this one
-    await this.prisma.presence.updateMany({ where: { employeeId, date }, data: { zoneAt: inp.at, unknownAlertAt: null, ...(insideNow || leaving ? { zoneInside: insideNow } : {}) } });
-    const sh = e.shift, start = sh ? hm(sh.startTime) : 9 * 60 + 30, end = sh ? hm(sh.endTime) : 18 * 60 + 30;
-    const afterEnd = end > start ? local.minutes >= end : local.minutes >= end && local.minutes < start;
+    if (hasLoc && before?.zoneLat != null && before.zoneAt) {
+      const km = haversineM(before.zoneLat, before.zoneLng!, inp.latitude!, inp.longitude!) / 1000, h = (+inp.at - +before.zoneAt) / 3600e3;
+      if (km > 5 && h > 0 && km / h > 300) await this.flag(employeeId, date, 'LOCATION_JUMP', `${Math.round(km)} km in ${Math.max(1, Math.round(h * 60))} min at ${clock(inp.at)}.`);
+    }
+    if (!inp.confirmed) await this.prisma.presence.updateMany({ where: { employeeId, date }, data: { zoneAt: inp.at, unknownAlertAt: null, ...(hasLoc ? { zoneLat: inp.latitude, zoneLng: inp.longitude, zoneAccuracyM: inp.accuracyM ?? null } : {}), ...(insideNow || leaving ? { zoneInside: insideNow } : {}) } });
+    const { end } = shiftTimes(e.shift);
     const evs = rec.events;
     const lastBreak = [...evs].reverse().find(x => x.type === 'BREAK_START' || x.type === 'BREAK_END');
     const onBreak = lastBreak?.type === 'BREAK_START';
     const lastExtra = [...evs].reverse().find(x => x.type === 'EXTRA_IN' || x.type === 'EXTRA_OUT');
     const inExtra = lastExtra?.type === 'EXTRA_IN';
+    // Confirm before acting. Clearly away (over 150 m), or sent later from the phone's queue, needs no waiting.
+    const out_ = !rec.checkOut ? onBreak : !inExtra; // counted as out now
+    const change = leaving && !out_ ? 'EXIT' : insideNow && out_ ? 'ENTRY' : null;
+    const wait = change === 'EXIT' ? (out != null && out > 150 ? 0 : det.exitConfirmMinutes) : change === 'ENTRY' ? det.entryConfirmMinutes : 0;
+    const setPending = (kind: string | null, at: Date | null) => this.prisma.presence.updateMany({ where: { employeeId, date }, data: { pendingKind: kind, pendingAt: at } });
+    if (!inp.confirmed && before?.pendingKind && (insideNow || leaving) && before.pendingKind !== change) await setPending(null, null); // turned out not to be one
+    if (!inp.confirmed && !inp.offline && change && wait > 0) {
+      const first = before?.pendingKind === change ? before.pendingAt : null;
+      if (!first || +inp.at - +first < wait * 60e3) {
+        if (!first) await setPending(change, inp.at);
+        return { action: change === 'EXIT' ? 'confirming_exit' : 'confirming_entry', retryMinutes: det.retryMinutes };
+      }
+      inp.at = first; // the time that counts is when it was first seen
+      local = workDay(inp.at, tz, e.shift);
+    }
+    if (change && (inp.confirmed || before?.pendingKind === change)) await setPending(null, null);
+    const afterEnd = local.minutes >= end;
+    const confidence = inp.confirmed === 'unsure' ? 'LOW' : confidenceOf({ inside: insideNow, outM: out, accuracyM: inp.accuracyM, onWifi });
+    if (change === 'EXIT' && confidence === 'LOW') await this.flag(employeeId, date, 'UNSURE_EXIT', `Left at ${clock(inp.at)} by one weak location report${out != null ? ` (${Math.round(out)} m outside)` : ''}. Please check.`);
+    if (change === 'EXIT' && !det.autoExit) return { action: 'none', inside: insideNow };
+    if (change === 'ENTRY' && (rec.checkOut && afterEnd ? !det.afterShift : !det.autoReturn)) return { action: 'none', inside: insideNow };
+    // Coming back asks for fingerprint / face again (app versions that can show it). The time counts either way.
+    const outSince = onBreak ? lastBreak!.at : rec.checkOut;
+    const askReturn = det.reverifyOnReturn && inp.accuracyM != null && !!outSince && +inp.at - +outSince >= (e.shift?.exitDelayMinutes ?? 15) * 60e3;
     const time = new Intl.DateTimeFormat('en-IN', { timeZone: tz, hour: '2-digit', minute: '2-digit' }).format(inp.at);
     const loc = { latitude: inp.latitude, longitude: inp.longitude, distanceM: hasLoc ? haversineM(inp.latitude!, inp.longitude!, geo.latitude, geo.longitude) : null };
-    const add = (type: EventType, method: string) => this.prisma.attendanceEvent.create({ data: { recordId: rec.id, employeeId, type, at: inp.at, ...loc, verify: VerifyStatus.VERIFIED, source: 'geofence', method, clientId: inp.clientId, offline: !!inp.offline } });
+    const add = (type: EventType, method: string) => this.prisma.attendanceEvent.create({ data: { recordId: rec.id, employeeId, type, at: inp.at, ...loc, accuracyM: inp.accuracyM, confidence, verify: askReturn && (type === 'BREAK_END' || type === 'EXTRA_IN') ? VerifyStatus.UNVERIFIED : VerifyStatus.VERIFIED, source: 'geofence', method, clientId: inp.clientId, offline: !!inp.offline } });
     const emit = (type: string) => this.notify.emitAdmins('attendance', { employeeId, employeeCode: e.employeeCode, name: e.name, type, at: inp.at });
     let action = 'none';
 
     if (!rec.checkOut) {
       if (leaving && afterEnd) {
-        await this.punch(employeeId, { type: 'CHECK_OUT', source: 'geofence', latitude: inp.latitude, longitude: inp.longitude, at: inp.offline ? inp.at : undefined, offline: inp.offline, clientId: inp.clientId });
+        await this.punch(employeeId, { type: 'CHECK_OUT', source: 'geofence', latitude: inp.latitude, longitude: inp.longitude, at: inp.at, offline: inp.offline, clientId: inp.clientId, accuracyM: inp.accuracyM });
         action = 'checked_out';
       } else if (leaving && !onBreak) {
         const visit = await this.activeVisit(employeeId, inp.at);
@@ -637,7 +676,83 @@ export class AttendanceService implements OnApplicationBootstrap {
       await this.notify.toEmployee(employeeId, 'extra_end', 'Extra hours recorded', `You left at ${time}. Extra hours today: ${Math.floor(r2.extraMinutes / 60)}h ${r2.extraMinutes % 60}m.`);
       emit('EXTRA_OUT');
     }
-    return { action, inside: insideNow, outsideM: out == null ? null : Math.round(out) };
+    const verifyReturn = askReturn && (action === 'break_end' || action === 'extra_start');
+    if (verifyReturn) await this.notify.toEmployee(employeeId, 'verify_return', 'Confirm you are back', `You came back at ${time}. Confirm with fingerprint, face or selfie. Your time is already counting.`);
+    return { action, inside: insideNow, outsideM: out == null ? null : Math.round(out), confidence, verifyReturn, retryMinutes: det.retryMinutes };
+  }
+
+  /**
+   * Every minute: entries / exits still waiting whose phone went quiet. A return is accepted after its waiting time. An
+   * exit seen only once waits three times as long (at least 10 min) for another report, then counts from the moment it
+   * was seen and is flagged for the admin. A GPS or internet gap alone never checks anyone out.
+   */
+  @Cron('* * * * *')
+  async confirmPending(now = new Date()) {
+    const list = await this.prisma.presence.findMany({ where: { pendingAt: { not: null, gte: new Date(+now - 864e5) } }, include: { employee: { include: { office: true, shift: true } } } });
+    let n = 0;
+    for (const p of list) {
+      const det = resolveDetection(p.employee.office?.detection, p.employee.shift?.detection);
+      const wait = p.pendingKind === 'EXIT' ? Math.max(10, det.exitConfirmMinutes * 3) : det.entryConfirmMinutes;
+      if (+now < +p.pendingAt! + wait * 60e3) continue;
+      if (p.zoneInside !== (p.pendingKind === 'ENTRY')) { await this.prisma.presence.update({ where: { id: p.id }, data: { pendingKind: null, pendingAt: null } }); continue; }
+      await this.zone(p.employeeId, { at: p.pendingAt!, latitude: p.zoneLat ?? undefined, longitude: p.zoneLng ?? undefined, accuracyM: p.zoneAccuracyM ?? undefined, inside: !!p.zoneInside, confirmed: p.pendingKind === 'EXIT' ? 'unsure' : 'sure' }).catch(e => console.error('confirmPending failed', e));
+      n++;
+    }
+    return n;
+  }
+
+  /** Notes something uncertain about a day for the admin (once per day and kind). Attendance is not changed by it. */
+  async flag(employeeId: string, date: Date, kind: string, detail: string) {
+    try {
+      const where = { employeeId_date_kind: { employeeId, date, kind } };
+      if (await this.prisma.attendanceException.findUnique({ where })) return;
+      await this.prisma.attendanceException.create({ data: { employeeId, date, kind, detail } });
+      const e = await this.prisma.employee.findUnique({ where: { id: employeeId }, select: { name: true, employeeCode: true } });
+      await this.notify.toAdmins('attendance_review', `Please check: ${e?.name}`, `${e?.employeeCode}: ${detail}`);
+    } catch (err) { console.error('flag failed', kind, err); }
+  }
+  private async clearFlag(employeeId: string, date: Date, kind: string) {
+    try { await this.prisma.attendanceException.deleteMany({ where: { employeeId, date, kind, status: 'OPEN' } }); } catch (err) { console.error('clearFlag failed', kind, err); }
+  }
+
+  /** The employee confirms an automatic return with fingerprint / face / selfie: the latest unconfirmed one(s) of the day. */
+  async verifyReturn(employeeId: string, inp: { method?: 'biometric' | 'selfie'; photo?: Express.Multer.File }) {
+    const e = await this.employee(employeeId);
+    const vm = e.shift?.verifyMethod || 'EITHER', method = inp.photo ? 'selfie' : inp.method;
+    if (!method || method === 'selfie' && !inp.photo) throw new BadRequestException('Confirm with fingerprint, face or a selfie');
+    if (vm === 'SELFIE' && method !== 'selfie') throw new BadRequestException('A selfie is required');
+    if (vm === 'BIOMETRIC' && method !== 'biometric') throw new BadRequestException('Fingerprint or face confirmation is required');
+    const date = dateOnly(workDay(new Date(), e.office?.timezone || 'Asia/Kolkata', e.shift).date);
+    const rec = await this.prisma.attendanceRecord.findUnique({ where: { employeeId_date: { employeeId, date } }, include: { events: { where: { verify: 'UNVERIFIED', type: { in: ['BREAK_END', 'EXTRA_IN'] } }, orderBy: { at: 'desc' } } } });
+    if (!rec?.events.length) return { ok: true, confirmed: 0 };
+    await this.prisma.attendanceEvent.updateMany({ where: { id: { in: rec.events.map(x => x.id) } }, data: { verify: VerifyStatus.VERIFIED, confirmedAt: new Date() } });
+    if (inp.photo) await this.savePhoto(rec.events[0].id, inp.photo);
+    await this.clearFlag(employeeId, date, 'RETURN_NOT_CONFIRMED');
+    this.notify.emitAdmins('attendance', { employeeId, type: 'VERIFY_RETURN', at: new Date() });
+    return { ok: true, confirmed: rec.events.length };
+  }
+
+  /** The phone says its location is off or not allowed during working hours. */
+  async locationProblem(employeeId: string, issue: 'GPS_OFF' | 'PERMISSION') {
+    const e = await this.employee(employeeId), l = workDay(new Date(), e.office?.timezone || 'Asia/Kolkata', e.shift), { start, end } = shiftTimes(e.shift);
+    if (l.minutes < start || l.minutes >= end || e.shift?.weeklyOffDays.includes(l.dow)) return { ok: true };
+    await this.flag(employeeId, dateOnly(l.date), 'LOCATION_OFF', issue === 'GPS_OFF' ? 'Location (GPS) is turned off on the phone.' : 'The app is not allowed to use location all the time.');
+    return { ok: true };
+  }
+
+  /** The day's separate sessions: normal, client visits and additional time. */
+  async sessions(rec: { employeeId: string; date: Date; checkIn: Date | null; checkOut: Date | null; events: any[] }, shift: any, tz: string, now = new Date()) {
+    if (!rec.checkIn) return [];
+    const visits = await this.prisma.clientVisit.findMany({ where: { employeeId: rec.employeeId, date: rec.date, status: 'APPROVED' } });
+    return sessionsOf(rec, rec.events, zonedTime(rec.date.toISOString().slice(0, 10), shiftTimes(shift).end, tz), shift?.exitDelayMinutes ?? 15, now, visits);
+  }
+
+  /** Every 15 min: returns not confirmed for 30 min are shown to the admin (the time still counts). */
+  @Cron('*/15 * * * *')
+  async flagUnconfirmed(now = new Date()) {
+    const evs = await this.prisma.attendanceEvent.findMany({ where: { verify: 'UNVERIFIED', type: { in: ['BREAK_END', 'EXTRA_IN'] }, at: { gte: new Date(+now - 2 * 864e5), lte: new Date(+now - 30 * 60e3) } }, include: { record: { select: { date: true } }, employee: { include: { office: true } } } });
+    for (const x of evs) await this.flag(x.employeeId, x.record.date, 'RETURN_NOT_CONFIRMED', `Came back at ${new Intl.DateTimeFormat('en-IN', { timeZone: x.employee.office?.timezone || 'Asia/Kolkata', hour: '2-digit', minute: '2-digit' }).format(x.at)} and did not confirm with fingerprint or face. The time is counted.`);
+    return evs.length;
   }
 
   /** Office WiFi match for an office ("bssid" / "ip" / null). */
@@ -669,7 +784,7 @@ export class AttendanceService implements OnApplicationBootstrap {
       }).catch(() => null);
     }
     if (match) {
-      const tz = e.office.timezone, date = dateOnly(localParts(new Date(), tz).date);
+      const tz = e.office.timezone, date = dateOnly(workDay(new Date(), tz, e.shift).date);
       const rec = await this.prisma.attendanceRecord.findUnique({ where: { employeeId_date: { employeeId, date } } });
       const sent = await this.prisma.notification.count({ where: { employeeId, type: 'wifi_arrived', createdAt: { gte: new Date(Date.now() - 12 * 3600e3) } } });
       if (!rec?.checkIn && !sent) await this.notify.toEmployee(employeeId, 'wifi_arrived', `You are at ${e.office.name}`, 'Connected to the office WiFi. Open RarevoAtt and confirm your check-in with fingerprint / Face ID.');
@@ -755,11 +870,14 @@ export class AttendanceService implements OnApplicationBootstrap {
   /**
    * Every 5 min: someone who reached the office but did not confirm check-in (fingerprint / face / selfie) within
    * the set minutes is checked in automatically at their arrival time, marked UNVERIFIED.
+   * With setting mustVerifyCheckIn (on by default) nobody is checked in without confirming: they are reminded instead,
+   * and the arrival is shown to the admin after an hour.
    * Setting autoCheckInMinutes (default 1 = right after arrival, 0 = off). Not on weekly offs, holidays, leave, or after the shift.
    */
   @Cron('*/5 * * * *')
   async autoCheckIns(now = new Date()) {
-    const after = Number(await this.leave.setting<any>('autoCheckInMinutes', 1));
+    const must = (await this.leave.setting<any>('mustVerifyCheckIn', true)) !== false;
+    const after = must ? 10 : Number(await this.leave.setting<any>('autoCheckInMinutes', 1));
     if (!(after > 0)) return 0;
     const waiting = await this.prisma.presence.findMany({
       where: { stage: { in: ['ARRIVED', 'VERIFYING'] }, arrivedAt: { lte: new Date(+now - after * 60e3), gte: new Date(+now - 20 * 3600e3) }, employee: { active: true } },
@@ -768,18 +886,25 @@ export class AttendanceService implements OnApplicationBootstrap {
     let done = 0;
     for (const p of waiting) {
       const e = p.employee, sh = e.shift, tz = e.office?.timezone || 'Asia/Kolkata';
-      const arrived = localParts(p.arrivedAt, tz), nowL = localParts(now, tz);
+      const arrived = workDay(p.arrivedAt, tz, sh), nowL = workDay(now, tz, sh);
       if (arrived.date !== nowL.date || +p.date !== +dateOnly(nowL.date)) continue; // only today's arrival
       if (sh?.weeklyOffDays.includes(nowL.dow)) continue;
-      const start = sh ? hm(sh.startTime) : 9 * 60 + 30, end = sh ? hm(sh.endTime) : 18 * 60 + 30;
-      if (end > start && nowL.minutes >= end) continue; // shift is over
+      const { start, end } = shiftTimes(sh);
+      if (nowL.minutes >= end) continue; // shift is over
       const date = p.date;
       if (await this.prisma.holiday.findUnique({ where: { date } })) continue;
       const leave = await this.prisma.leaveRequest.findFirst({ where: { employeeId: e.id, status: 'APPROVED', kind: { not: 'WFH' }, OR: [{ dates: { has: date } }, { dates: { isEmpty: true }, fromDate: { lte: date }, toDate: { gte: date } }] } });
       if (leave) continue;
       const rec = await this.prisma.attendanceRecord.findUnique({ where: { employeeId_date: { employeeId: e.id, date } } });
       if (rec?.checkIn) { await this.prisma.presence.update({ where: { id: p.id }, data: { stage: 'CHECKED_IN' } }); continue; }
-      const at = p.arrivedAt, local = localParts(at, tz);
+      const at = p.arrivedAt, local = workDay(at, tz, sh);
+      if (must) {
+        const clock = new Intl.DateTimeFormat('en-IN', { timeZone: tz, hour: '2-digit', minute: '2-digit' }).format(at), waited = +now - +at;
+        const sent = await this.prisma.notification.findMany({ where: { employeeId: e.id, type: 'verify_checkin', createdAt: { gte: at } }, orderBy: { createdAt: 'desc' } });
+        if (sent.length < 3 && (!sent[0] || +now - +sent[0].createdAt >= 20 * 60e3)) await this.notify.toEmployee(e.id, 'verify_checkin', 'Confirm your check-in', `You reached the office at ${clock}. You are not checked in until you confirm with fingerprint, face or selfie.`);
+        if (waited >= 60 * 60e3) await this.flag(e.id, date, 'ARRIVED_NOT_CONFIRMED', `Reached the office at ${clock} but did not confirm the check-in.`);
+        continue;
+      }
       const lateMinutes = local.minutes - (start + (sh?.graceMinutes ?? 10)) > 0 ? local.minutes - start : 0;
       const record = await this.prisma.attendanceRecord.upsert({
         where: { employeeId_date: { employeeId: e.id, date } },
@@ -832,8 +957,8 @@ export class AttendanceService implements OnApplicationBootstrap {
       include: { employee: { include: { shift: true, office: true } } },
     });
     for (const r of open) {
-      const tz = r.employee.office?.timezone || 'Asia/Kolkata', l = localParts(now, tz), sh = r.employee.shift;
-      if (!sh || l.minutes >= hm(sh.endTime) || l.date !== r.date.toISOString().slice(0, 10)) continue;
+      const tz = r.employee.office?.timezone || 'Asia/Kolkata', l = workDay(now, tz, r.employee.shift), sh = r.employee.shift;
+      if (!sh || l.minutes >= shiftTimes(sh).end || l.date !== r.date.toISOString().slice(0, 10)) continue;
       const p = await this.prisma.presence.findUnique({ where: { employeeId_date: { employeeId: r.employeeId, date: r.date } } });
       const last = p?.zoneAt || r.checkIn!;
       if (+now - +last < gap * 60e3 || p?.unknownAlertAt) continue;
@@ -884,9 +1009,7 @@ export class AttendanceService implements OnApplicationBootstrap {
     let closed = 0;
     for (const r of open) {
       const sh = r.employee.shift, tz = r.employee.office?.timezone || 'Asia/Kolkata';
-      const start = sh ? hm(sh.startTime) : 9 * 60 + 30;
-      let end = sh ? hm(sh.endTime) : 18 * 60 + 30;
-      if (end <= start) end += 1440; // overnight shift ends the next day
+      const { end } = shiftTimes(sh); // a night shift ends the next day
       const shiftEnd = zonedTime(r.date.toISOString().slice(0, 10), end, tz);
       if (+now < +shiftEnd + after * 60e3) continue;
       const last = r.events[0]?.at;
@@ -903,10 +1026,16 @@ export class AttendanceService implements OnApplicationBootstrap {
       if (!stillOpenExit) {
         const p = await this.prisma.presence.findUnique({ where: { employeeId_date: { employeeId: r.employeeId, date: r.date } } });
         const android = await this.prisma.deviceRegistration.count({ where: { employeeId: r.employeeId, active: true, platform: { not: 'WEB' } } });
-        const sameDay = localParts(now, tz).date === r.date.toISOString().slice(0, 10);
+        const sameDay = workDay(now, tz, sh).date === r.date.toISOString().slice(0, 10);
         // Still in the office only while the phone keeps reporting: no GPS / WiFi report for 30 min = gone.
         const fresh = p?.zoneAt && +now - +p.zoneAt < (await this.gpsStaleMinutes()) * 60e3;
-        if (android && p?.zoneInside === true && sameDay && fresh) continue;
+        if (android && p?.zoneInside === true && sameDay && fresh) {
+          // Still in the office: the normal shift is complete, the time from here on is additional.
+          const told = await this.prisma.notification.count({ where: { employeeId: r.employeeId, type: 'shift_completed', createdAt: { gte: new Date(+now - 12 * 3600e3) } } });
+          if (!told) await this.notify.toEmployee(r.employeeId, 'shift_completed', 'Shift completed', 'No need to check out. Time you stay longer is counted until you leave the office.');
+          continue;
+        }
+        if (android && (!p?.zoneAt || +p.zoneAt < +shiftEnd - 60 * 60e3)) await this.flag(r.employeeId, r.date, 'NO_LOCATION_AT_END', `No location from the phone at the shift end (last: ${p?.zoneAt ? new Intl.DateTimeFormat('en-IN', { timeZone: tz, hour: '2-digit', minute: '2-digit' }).format(p.zoneAt) : 'none today'}). The day was closed at the shift end; the real leaving time is not known.`);
         if (android && p?.zoneInside && p.zoneAt && +p.zoneAt > +at) at = p.zoneAt; // last seen in the office
       }
       if (lastBreak?.type === 'BREAK_START' && lastBreak.source === 'geofence' && +lastBreak.at < +shiftEnd) {
@@ -935,7 +1064,7 @@ export class AttendanceService implements OnApplicationBootstrap {
     await this.locationGaps().catch(err => console.error('locationGaps failed', err));
     const emps = await this.prisma.employee.findMany({ where: { active: true, officeId: { not: null } }, include: { office: true, shift: true } });
     for (const e of emps) {
-      const tz = e.office!.timezone, l = localParts(new Date(), tz), date = dateOnly(l.date);
+      const tz = e.office!.timezone, l = workDay(new Date(), tz, e.shift), date = dateOnly(l.date);
       const s = e.shift; if (!s || s.weeklyOffDays.includes(l.dow)) continue;
       const rec = await this.prisma.attendanceRecord.findUnique({ where: { employeeId_date: { employeeId: e.id, date } } });
       const holiday = await this.prisma.holiday.findUnique({ where: { date } });
@@ -944,7 +1073,7 @@ export class AttendanceService implements OnApplicationBootstrap {
       // Work from home with check-in: a normal working day (they check in from home; no check-in = absent).
       const wfhCheckIn = leave?.kind === 'WFH' && (await loadRules(this.prisma, e.id)).rules.wfhRequiresCheckIn;
       if (leave && !wfhCheckIn) { if (!rec) await this.prisma.attendanceRecord.create({ data: { employeeId: e.id, officeId: e.officeId, date, status: leave.kind === 'WFH' ? 'WFH' : 'LEAVE', leaveDeduct: leave.kind !== 'WFH' && leave.lopDates.some(d => +d === +date) ? 'LOP' : null } }); continue; }
-      const start = hm(s.startTime), end = hm(s.endTime);
+      const { start, end } = shiftTimes(s);
       // Web app users can't get reminders scheduled on the phone: send "time to check in" at shift start.
       if (!rec && l.minutes >= start && l.minutes < start + 15) {
         const web = await this.prisma.deviceRegistration.count({ where: { employeeId: e.id, active: true, platform: 'WEB' } });

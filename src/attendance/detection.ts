@@ -1,0 +1,96 @@
+/**
+ * Office detection settings. Defaults, then the office's own values, then the shift's. Admin: Office locations / Shifts.
+ */
+export interface Detection {
+  autoExit: boolean;            // leaving the office checks out by itself
+  autoReturn: boolean;          // coming back checks in by itself
+  afterShift: boolean;          // coming back after the shift counts additional time
+  reverifyOnReturn: boolean;    // ask for fingerprint / face on every return (the time counts either way)
+  exitConfirmMinutes: number;   // just outside the area: wait this long before it counts as leaving
+  entryConfirmMinutes: number;  // back: wait this long before it counts as returned
+  maxAccuracyM: number;         // a GPS fix less exact than this can't prove leaving
+  retryMinutes: number;         // how often the phone looks while checked in
+}
+export const DEFAULT_DETECTION: Detection = { autoExit: true, autoReturn: true, afterShift: true, reverifyOnReturn: true, exitConfirmMinutes: 3, entryConfirmMinutes: 0, maxAccuracyM: 100, retryMinutes: 2 };
+const LIMITS: Partial<Record<keyof Detection, [number, number]>> = { exitConfirmMinutes: [0, 30], entryConfirmMinutes: [0, 30], maxAccuracyM: [20, 500], retryMinutes: [1, 15] };
+
+/** Keeps only known, valid values; blank = not set here (use the next level). */
+export function cleanDetection(b: any): Partial<Detection> {
+  const o: any = {};
+  if (!b || typeof b !== 'object') return o;
+  for (const k of Object.keys(DEFAULT_DETECTION) as (keyof Detection)[]) {
+    const v = b[k], lim = LIMITS[k];
+    if (lim) { if (v !== null && v !== '' && v !== undefined && Number.isFinite(+v)) o[k] = Math.min(lim[1], Math.max(lim[0], Math.round(+v))); }
+    else if (typeof v === 'boolean') o[k] = v;
+  }
+  return o;
+}
+export const resolveDetection = (office?: any, shift?: any): Detection => ({ ...DEFAULT_DETECTION, ...cleanDetection(office), ...cleanDetection(shift) });
+
+export type Confidence = 'HIGH' | 'MEDIUM' | 'LOW';
+/** How sure an entry or exit is, from independent signals: GPS distance and accuracy, and the office WiFi. */
+export function confidenceOf(s: { inside: boolean; outM: number | null; accuracyM?: number | null; onWifi: boolean }): Confidence {
+  const gpsInside = s.outM != null && s.outM <= 15;
+  if (s.inside) {
+    if (s.onWifi) return s.outM == null || gpsInside ? 'HIGH' : 'MEDIUM'; // WiFi and GPS disagree
+    if (s.outM == null) return 'LOW';
+    return s.accuracyM == null ? 'MEDIUM' : s.accuracyM <= 30 ? 'HIGH' : s.accuracyM <= 100 ? 'MEDIUM' : 'LOW';
+  }
+  if (s.outM == null) return 'LOW';
+  if (s.accuracyM == null) return s.outM > 150 ? 'HIGH' : 'MEDIUM';
+  return s.accuracyM > s.outM ? 'LOW' : s.outM > 100 ? 'HIGH' : 'MEDIUM';
+}
+
+export interface SessionEvent { id?: string; type: string; at: Date; source?: string | null; method?: string | null; verify?: string | null; confidence?: string | null }
+export interface Session { id: string | null; type: 'NORMAL' | 'ADDITIONAL' | 'VISIT'; in: Date; out: Date | null; minutes: number; inSource: string | null; inMethod: string | null; outSource: string | null; outMethod: string | null; verify: string | null; confidence: string | null; automatic: boolean; status: 'OPEN' | 'CLOSED' }
+
+/**
+ * The day's separate working sessions, read from its events (nothing is stored twice, so they always match the
+ * history). Leaving the office ends a session and coming back starts the next. A session that runs past the shift end
+ * is split there: the rest is additional time. Every trip to a client (approved hours) is a session of its own; coming
+ * back early ends it at that moment. Breaks taken by button and steps out shorter than the grace stay inside.
+ */
+export function sessionsOf(rec: { checkIn: Date | null; checkOut: Date | null }, events: SessionEvent[], shiftEnd: Date | null, graceMinutes: number, now = new Date(), visits: { fromAt: Date; toAt: Date }[] = []): Session[] {
+  if (!rec.checkIn) return [];
+  const evs = [...events].sort((a, b) => +a.at - +b.at), out: Session[] = [];
+  const min = (a: Date, b: Date) => Math.max(0, Math.round((+b - +a) / 60e3));
+  const push = (a: Date, b: Date | null, i: SessionEvent | undefined, o: SessionEvent | undefined, extra = false) => {
+    if (b && +b <= +a) return;
+    const base = { id: i?.id ?? null, inSource: i?.source ?? null, inMethod: i?.method ?? null, verify: i?.verify ?? null, confidence: i?.confidence ?? null, automatic: i?.source === 'geofence' || i?.source === 'system' };
+    const end = { outSource: o?.source ?? null, outMethod: o?.method ?? null };
+    const stop = b || now;
+    if (!extra && shiftEnd && +a < +shiftEnd && +stop > +shiftEnd + 60e3) {
+      out.push({ ...base, type: 'NORMAL', in: a, out: shiftEnd, minutes: min(a, shiftEnd), outSource: 'system', outMethod: 'shift_end', status: 'CLOSED' });
+      out.push({ ...base, ...end, type: 'ADDITIONAL', in: shiftEnd, out: b, minutes: min(shiftEnd, stop), status: b ? 'CLOSED' : 'OPEN' });
+      return;
+    }
+    out.push({ ...base, ...end, type: extra || (shiftEnd && +a >= +shiftEnd) ? 'ADDITIONAL' : 'NORMAL', in: a, out: b, minutes: min(a, stop), status: b ? 'CLOSED' : 'OPEN' });
+  };
+  // The part of a time away that approved client visits cover.
+  const trip = (l: SessionEvent, back: Date | null, b?: SessionEvent) => {
+    const until = back || rec.checkOut || now;
+    for (const v of visits) {
+      const a = new Date(Math.max(+l.at, +v.fromAt)), z = new Date(Math.min(+until, +v.toAt));
+      if (+z <= +a) continue;
+      const open = !back && !rec.checkOut && +v.toAt > +now;
+      out.push({ id: l.id ?? null, type: 'VISIT', in: a, out: open ? null : z, minutes: min(a, z), inSource: l.source ?? null, inMethod: 'visit', outSource: b?.source ?? null, outMethod: b?.method ?? null, verify: null, confidence: l.confidence ?? null, automatic: true, status: open ? 'OPEN' : 'CLOSED' });
+    }
+  };
+  let from: Date | null = rec.checkIn, inEv = evs.find(x => x.type === 'CHECK_IN'), left: SessionEvent | null = null, x: SessionEvent | null = null;
+  for (const e of evs) {
+    if (rec.checkOut && +e.at > +rec.checkOut && !e.type.startsWith('EXTRA')) continue;
+    if (e.type === 'BREAK_START' && e.source === 'geofence' && from && !left) left = e;
+    else if (e.type === 'BREAK_END' && left) {
+      if (+e.at - +left.at >= graceMinutes * 60e3) { push(from!, left.at, inEv, left); trip(left, e.at, e); from = e.at; inEv = e; }
+      left = null;
+    } else if (e.type === 'EXTRA_IN' && !x) x = e;
+    else if (e.type === 'EXTRA_OUT' && x) { push(x.at, e.at, x, e, true); x = null; }
+  }
+  if (from) {
+    const co = [...evs].reverse().find(e => e.type === 'CHECK_OUT');
+    if (left) { push(from, left.at, inEv, left); trip(left, null); } // out now, or left and never came back
+    else push(from, rec.checkOut, inEv, rec.checkOut ? co : undefined);
+  }
+  if (x) push(x.at, null, x, undefined, true);
+  return out.sort((a, b) => +a.in - +b.in);
+}
