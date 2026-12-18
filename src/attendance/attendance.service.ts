@@ -745,9 +745,10 @@ export class AttendanceService {
         const p = await this.prisma.presence.findUnique({ where: { employeeId_date: { employeeId: r.employeeId, date: r.date } } });
         const android = await this.prisma.deviceRegistration.count({ where: { employeeId: r.employeeId, active: true, platform: { not: 'WEB' } } });
         const sameDay = localParts(now, tz).date === r.date.toISOString().slice(0, 10);
-        // Still in the office only while the phone keeps reporting: no GPS / WiFi report for 30 min = gone.
-        const fresh = p?.zoneAt && +now - +p.zoneAt < (await this.gpsStaleMinutes()) * 60e3;
-        if (android && p?.zoneInside === true && sameDay && fresh) continue;
+        // Last report says in the office: keep working, never close at the shift end. Phones on older app versions (or
+        // with Android battery saving) report rarely, so a quiet phone is NOT treated as gone; the day closes when the
+        // phone reports leaving, or at midnight (at the shift end or the last time seen, whichever is later).
+        if (android && p?.zoneInside === true && sameDay) continue;
         if (android && p?.zoneInside && p.zoneAt && +p.zoneAt > +at) at = p.zoneAt; // last seen in the office
       }
       if (lastBreak?.type === 'BREAK_START' && lastBreak.source === 'geofence' && +lastBreak.at < +shiftEnd) {
