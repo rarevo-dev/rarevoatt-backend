@@ -365,6 +365,9 @@ model LeavePolicy {
   monthly      Float? // added each month; null = yearly / 12
   monthlyLimit Float? // most days usable in one month; null = no limit
   carryForward Boolean    @default(true) // unused days move to the next month (the year still resets in January)
+  carryLimit   Float? // most days carried into the next month; null = no limit (the rest lapses)
+  allowNegative Boolean   @default(false) // leave beyond the balance is paid and the balance goes below 0 (recovered by later credits)
+  maxNegative  Float? // lowest balance allowed, e.g. 3 = down to -3; null = no limit. Beyond it: loss of pay
   isDefault    Boolean    @default(false)
   createdAt    DateTime   @default(now())
   employees    Employee[]

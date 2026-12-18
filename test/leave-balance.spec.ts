@@ -88,6 +88,22 @@ assert.equal(D(raw(DEFAULT_POLICY, 1, used({})))[0].carriedIn, 0);
   assert.equal(yearTotals(raw(DEFAULT_POLICY, 1, used({}), [], [], [], adj), 12).entitled, 15);
 }
 
+// Negative balance allowed: 3 days in January with 1.17 built up -> -1.83, recovered by later credits.
+{
+  const NEG = { ...DEFAULT_POLICY, allowNegative: true };
+  const mn = D(raw(NEG, 1, used({ 1: 3 })));
+  assert.equal(mn[0].remaining, -1.83); assert.equal(mn[1].carriedIn, -1.83); assert.equal(mn[1].remaining, -0.67); assert.equal(mn[2].remaining, 0.5);
+  assert.equal(yearTotals(raw(NEG, 1, used({ 1: 3 })), 1, true).remainingYear, 11); // year view: 14 - 3
+  // The spec example: opening 1 + credit 1 - used 3 = -1.
+  const m1 = D(raw({ ...NEG, yearly: 12 }, 1, used({ 2: 3 })));
+  assert.equal(m1[1].remaining, -1); assert.equal(m1[2].remaining, 0);
+  // Not allowed (default): never shown below 0.
+  assert.equal(D(raw(DEFAULT_POLICY, 1, used({ 1: 3 })))[0].remaining, 0);
+  // Carry limit 2: Jan 1.17 carried, Feb 2.33 -> only 2 carried, 0.33 lapses.
+  const mc = D(raw({ ...DEFAULT_POLICY, carryLimit: 2 }, 1, used({})));
+  assert.equal(mc[1].carriedOut, 2); assert.equal(mc[1].lapsed, 0.33);
+}
+
 // Policy cleaning: null monthly = auto, '' limit = no limit, bad values ignored.
 assert.deepEqual(cleanPolicy({ yearly: '16', monthly: null, monthlyLimit: '', carryForward: false, junk: 1 }), { yearly: 16, monthly: null, monthlyLimit: null, carryForward: false });
 assert.deepEqual(cleanPolicy({ yearly: -2, monthly: 'x' }), {});

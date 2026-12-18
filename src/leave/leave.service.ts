@@ -18,9 +18,9 @@ export function requestDates(r: { dates?: Date[] | null; fromDate: Date; toDate:
  * The leave pool. `monthly` null = yearly / 12 (divided automatically); a number = that much is added each month
  * until the yearly total is reached. `monthlyLimit` null = no limit.
  */
-export interface LeavePolicy { yearly: number; monthly: number | null; monthlyLimit: number | null; carryForward: boolean }
+export interface LeavePolicy { yearly: number; monthly: number | null; monthlyLimit: number | null; carryForward: boolean; carryLimit?: number | null; allowNegative?: boolean; maxNegative?: number | null }
 export type LeavePolicyOverride = Partial<LeavePolicy>;
-export const DEFAULT_POLICY: LeavePolicy = { yearly: 14, monthly: null, monthlyLimit: null, carryForward: true };
+export const DEFAULT_POLICY: LeavePolicy = { yearly: 14, monthly: null, monthlyLimit: null, carryForward: true, carryLimit: null, allowNegative: false, maxNegative: null };
 
 const num = (v: any) => (v === null || v === '' ? null : Number.isFinite(+v) && +v >= 0 ? +v : undefined);
 /** Cleans a policy from a request body or the database. Keys that are missing or invalid are left out. */
@@ -31,6 +31,9 @@ export function cleanPolicy(b: any): LeavePolicyOverride {
   if ('monthly' in b && num(b.monthly) !== undefined) out.monthly = num(b.monthly) === null || b.monthly === 'auto' ? null : Math.min(31, num(b.monthly)!);
   if ('monthlyLimit' in b && num(b.monthlyLimit) !== undefined) out.monthlyLimit = num(b.monthlyLimit) === null ? null : Math.min(31, num(b.monthlyLimit)!);
   if ('carryForward' in b && typeof b.carryForward === 'boolean') out.carryForward = b.carryForward;
+  if ('carryLimit' in b && num(b.carryLimit) !== undefined) out.carryLimit = num(b.carryLimit) === null ? null : Math.min(366, num(b.carryLimit)!);
+  if ('allowNegative' in b && typeof b.allowNegative === 'boolean') out.allowNegative = b.allowNegative;
+  if ('maxNegative' in b && num(b.maxNegative) !== undefined) out.maxNegative = num(b.maxNegative) === null ? null : Math.min(366, num(b.maxNegative)!);
   return out;
 }
 
@@ -55,19 +58,21 @@ export function computeMonths(p: LeavePolicy, startMonth: number, used: number[]
     accruedSoFar += accrued;
     const adjusted = adjust[m] || 0;
     const pool = carry + accrued + adjusted;
-    const usable = Math.max(0, p.monthlyLimit != null ? Math.min(pool, p.monthlyLimit) : pool);
+    const usableRaw = p.monthlyLimit != null ? Math.min(pool, p.monthlyLimit) : pool;
+    const usable = Math.max(0, usableRaw);
     const u = used[m] || 0;
     const left = pool - u;
     // Unused days carry (or lapse); days used beyond the balance (e.g. under an older policy) come off later months.
-    const carriedOut = left < 0 ? left : p.carryForward ? left : 0;
-    months.push({ month: m, accrued, carriedIn: carry, usable, used: u, lop: lop[m] || 0, extra: extra[m] || 0, wfh: wfh[m] || 0, adjusted, remaining: Math.max(0, usable - u), carriedOut, lapsed: Math.max(0, left - carriedOut) });
+    // Below zero carries as a debt (taken off later credits); above zero carries up to the carry limit, the rest lapses.
+    const carriedOut = left < 0 ? left : p.carryForward ? (p.carryLimit != null ? Math.min(left, p.carryLimit) : left) : 0;
+    months.push({ month: m, accrued, carriedIn: carry, usable, used: u, lop: lop[m] || 0, extra: extra[m] || 0, wfh: wfh[m] || 0, adjusted, remaining: p.allowNegative ? usableRaw - u : Math.max(0, usable - u), carriedOut, lapsed: Math.max(0, left - carriedOut) });
     carry = carriedOut;
   }
   return months;
 }
 
 /** Year totals from the months, as seen in month `curMonth` (1..12). */
-export function yearTotals(months: MonthBalance[], curMonth: number) {
+export function yearTotals(months: MonthBalance[], curMonth: number, allowNegative = false) {
   const sum = (k: keyof MonthBalance) => r2(months.reduce((a, m) => a + (m[k] as number), 0));
   const entitled = r2(sum('accrued') + sum('adjusted')), used = sum('used');
   // Days that already lapsed (carry forward off) can't be used any more this year.
@@ -75,7 +80,7 @@ export function yearTotals(months: MonthBalance[], curMonth: number) {
   return {
     entitled, used, lapsed, lop: sum('lop'), extraPaid: sum('extra'), wfh: sum('wfh'),
     accruedSoFar: r2(months.filter(m => m.month <= curMonth).reduce((a, m) => a + m.accrued, 0)),
-    remainingYear: r2(Math.max(0, entitled - used - lapsed)),
+    remainingYear: r2(allowNegative ? entitled - used - lapsed : Math.max(0, entitled - used - lapsed)),
     remainingThisMonth: r2(months[curMonth - 1].remaining),
   };
 }
@@ -93,8 +98,8 @@ export class LeaveService {
   }
 
   /** Values of a policy row as a LeavePolicy. */
-  static fromRow(r: { yearly: number; monthly: number | null; monthlyLimit: number | null; carryForward: boolean }): LeavePolicy {
-    return { yearly: r.yearly, monthly: r.monthly, monthlyLimit: r.monthlyLimit, carryForward: r.carryForward };
+  static fromRow(r: { yearly: number; monthly: number | null; monthlyLimit: number | null; carryForward: boolean; carryLimit?: number | null; allowNegative?: boolean; maxNegative?: number | null }): LeavePolicy {
+    return { yearly: r.yearly, monthly: r.monthly, monthlyLimit: r.monthlyLimit, carryForward: r.carryForward, carryLimit: r.carryLimit ?? null, allowNegative: !!r.allowNegative, maxNegative: r.maxNegative ?? null };
   }
 
   /** The default named policy; created on first use from the old single company policy (Setting "leavePolicy"). */
@@ -167,6 +172,9 @@ export class LeaveService {
   async split(employeeId: string, dates: string[], excludeRequestId?: string) {
     const days = await this.workingDays(employeeId, dates);
     const paid: string[] = [], lop: string[] = [];
+    const { effective: pol } = await this.policyFor(employeeId);
+    // A day is paid when the month has a full day left, or (negative balance allowed) when it stays above the limit.
+    const canPay = (rem: number) => rem >= 1 - 1e-9 || (!!pol.allowNegative && rem - 1 >= -(pol.maxNegative ?? Infinity) - 1e-9);
     const byYear = new Map<number, string[]>();
     for (const d of days) byYear.set(+d.slice(0, 4), [...(byYear.get(+d.slice(0, 4)) || []), d]);
     for (const [year, ds] of byYear) {
@@ -174,7 +182,7 @@ export class LeaveService {
       for (const d of ds) {
         const months = await this.balance(employeeId, year, extra, excludeRequestId);
         const m = monthOf(d);
-        if (months[m - 1].remaining >= 1 - 1e-9) { paid.push(d); extra[m] = (extra[m] || 0) + 1; } else lop.push(d);
+        if (canPay(months[m - 1].remaining)) { paid.push(d); extra[m] = (extra[m] || 0) + 1; } else lop.push(d);
       }
     }
     return { days, paid, lop };
@@ -186,8 +194,9 @@ export class LeaveService {
    */
   async absenceDeduct(employeeId: string, date: Date): Promise<'LEAVE' | 'LOP'> {
     if (!(await this.setting('absentUsesLeave', true))) return 'LOP';
-    const months = await this.balance(employeeId, date.getUTCFullYear());
-    return yearTotals(months, date.getUTCMonth() + 1).remainingYear >= 1 - 1e-9 ? 'LEAVE' : 'LOP';
+    const [months, { effective: pol }] = await Promise.all([this.balance(employeeId, date.getUTCFullYear()), this.policyFor(employeeId)]);
+    const rem = yearTotals(months, date.getUTCMonth() + 1, !!pol.allowNegative).remainingYear;
+    return rem >= 1 - 1e-9 || (pol.allowNegative && rem - 1 >= -(pol.maxNegative ?? Infinity) - 1e-9) ? 'LEAVE' : 'LOP';
   }
 
   private curMonth(year: number) {
@@ -262,11 +271,11 @@ export class LeaveService {
   async report(employeeIds: string[], year: number, month: number) {
     const rows = [];
     for (const id of employeeIds) {
-      const months = await this.balance(id, year);
+      const [months, { effective: pol }] = await Promise.all([this.balance(id, year), this.policyFor(id)]);
       const sel = month ? months.filter(m => m.month === month) : months;
       const pick = month ? months[month - 1] : null;
       const sum = (k: keyof MonthBalance) => r2(sel.reduce((a, m) => a + (m[k] as number), 0));
-      const t = yearTotals(months, month || this.curMonth(year));
+      const t = yearTotals(months, month || this.curMonth(year), !!pol.allowNegative);
       rows.push({
         employeeId: id, credited: r2(sum('accrued') + sum('adjusted')), adjusted: sum('adjusted'), used: sum('used'), lop: sum('lop'), extraPaid: sum('extra'), wfh: sum('wfh'),
         opening: pick ? r2(pick.carriedIn) : 0, closing: pick ? r2(pick.carriedIn + pick.accrued + pick.adjusted - pick.used) : t.remainingYear, remainingYear: t.remainingYear,
@@ -278,7 +287,7 @@ export class LeaveService {
   /** Short balance for lists (employee cards). */
   async brief(employeeId: string, year: number) {
     const [{ effective, override, policyId, policyName }, months] = await Promise.all([this.policyFor(employeeId), this.balance(employeeId, year)]);
-    const t = yearTotals(months, this.curMonth(year));
+    const t = yearTotals(months, this.curMonth(year), !!effective.allowNegative);
     return { employeeId, policyId, policyName, yearly: effective.yearly, monthly: r2(effective.monthly ?? effective.yearly / 12), custom: Object.keys(override).length > 0, entitled: t.entitled, used: t.used, remainingYear: t.remainingYear, remainingThisMonth: t.remainingThisMonth, lop: t.lop };
   }
 
@@ -293,7 +302,7 @@ export class LeaveService {
       this.prisma.leaveRequest.findMany({ where: { employeeId, status: 'APPROVED', kind: { not: 'WFH' }, fromDate: { lte: to }, toDate: { gte: from } }, include: { leaveType: true } }),
     ]);
     const cur = this.curMonth(year);
-    const t = yearTotals(months, cur);
+    const t = yearTotals(months, cur, !!effective.allowNegative);
     const absentLop = absent.filter(a => a.leaveDeduct !== 'LEAVE').length;
     const byReason: Record<string, number> = {};
     for (const r of approved) byReason[r.leaveType?.name || 'Leave'] = (byReason[r.leaveType?.name || 'Leave'] || 0) + r.paidDays;
