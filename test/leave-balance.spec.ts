@@ -116,7 +116,7 @@ assert.deepEqual(cleanPolicy({ yearly: -2, monthly: 'x' }), {});
     employee: { findUnique: async () => ({ leavePolicy: null, leavePolicyRef: { id: 'p', name: 'Company policy', ...DEFAULT_POLICY, ...policy }, shift: { weeklyOffDays: [] }, attendanceRules: null }) },
     attendanceRecord: { findMany: async () => [] },
     leaveAdjustment: { findMany: async ({ where }: any) => adjustments.filter(a => a.year === where.year) },
-    leaveRequest: { count: async () => 0, findMany: async ({ where }: any) => leaves.filter(d => at(d) >= where.toDate.gte && at(d) <= where.fromDate.lte).map(d => ({ id: d, kind: 'LEAVE', status: 'APPROVED', dates: [at(d)], fromDate: at(d), toDate: at(d), lopDates: [], paidDays: 1 })) },
+    leaveRequest: { count: async () => 0, findMany: async ({ where }: any) => leaves.map(x => x.split('/')).filter(([d]) => at(d) >= where.toDate.gte && at(d) <= where.fromDate.lte).map(([d, half]) => ({ id: d, kind: 'LEAVE', status: 'APPROVED', half: half ?? null, dates: [at(d)], fromDate: at(d), toDate: at(d), lopDates: [], paidDays: 1 })) },
   } as any);
   const jan = async (s: LeaveService) => D(await s.balance('e1', 2027))[0];
   // December not used: its 1.17 is there in January, 2.33 with January's own.
@@ -126,6 +126,10 @@ assert.deepEqual(cleanPolicy({ yearly: -2, monthly: 'x' }), {});
   assert.deepEqual([t27.opening, t27.entitled, t27.remainingYear], [1.17, 14, 15.17]);
   // One day taken in December: only the rest moves.
   assert.equal((await jan(svc({}, ['2026-12-21']))).carriedIn, 0.17);
+  // Half a day in December takes 0.5. With 1.17: two half days are paid, a third is loss of pay.
+  assert.equal((await jan(svc({}, ['2026-12-21/FIRST']))).carriedIn, 0.67);
+  const hq = await svc({}).split('e1', ['2026-12-21', '2026-12-22', '2026-12-23'], undefined, 0.5);
+  assert.deepEqual([hq.paid.length, hq.lop.length], [2, 1]);
   // Four days taken with 1.17 built up: nothing moves, and the new year does not start below zero.
   assert.equal((await jan(svc({}, [], [{ year: 2026, month: 12, kind: 'TAKEN', days: 4 }]))).carriedIn, 0);
   // Carry forward off: nothing moves. Carry limit 1: only 1 moves.

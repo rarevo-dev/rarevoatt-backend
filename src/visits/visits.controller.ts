@@ -68,9 +68,11 @@ export class VisitsController {
   }
 
   @Kind('admin') @Get('visits')
-  list(@User() u: Principal, @Query('status') status?: string, @Query('employeeId') employeeId?: string, @Query('month') month?: string) {
-    const [y, m] = /^\d{4}-(0[1-9]|1[0-2])$/.test(month || '') ? month!.split('-').map(Number) : []; // one month: all of its visits
-    return this.prisma.clientVisit.findMany({ where: { ...(status === 'PENDING' ? { OR: [{ status }, { extraStatus: status }] } : { status: status || undefined }), employeeId: employeeId || undefined, ...(y ? { date: { gte: new Date(Date.UTC(y, m - 1, 1)), lte: new Date(Date.UTC(y, m, 0)) } } : {}), employee: employeeScope(u) }, include: { employee: { select: { id: true, name: true, employeeCode: true } } }, orderBy: { fromAt: 'desc' }, take: y ? undefined : 300 });
+  list(@User() u: Principal, @Query('status') status?: string, @Query('employeeId') employeeId?: string, @Query('month') month?: string, @Query('year') year?: string) {
+    const [y, m] = /^\d{4}-(0[1-9]|1[0-2])$/.test(month || '') ? month!.split('-').map(Number) : []; // one month or year: all of its visits
+    const yr = /^20\d{2}$/.test(year || '') ? +year! : 0;
+    const range = y ? { gte: new Date(Date.UTC(y, m - 1, 1)), lte: new Date(Date.UTC(y, m, 0)) } : yr ? { gte: new Date(Date.UTC(yr, 0, 1)), lte: new Date(Date.UTC(yr, 11, 31)) } : null;
+    return this.prisma.clientVisit.findMany({ where: { ...(status === 'PENDING' ? { OR: [{ status }, { extraStatus: status }] } : { status: status || undefined }), employeeId: employeeId || undefined, ...(range ? { date: range } : {}), employee: employeeScope(u) }, include: { employee: { select: { id: true, name: true, employeeCode: true } } }, orderBy: { fromAt: 'desc' }, take: range ? undefined : 300 });
   }
 
   /** Approve / reject. A finished day is recalculated so the visit hours move from break to work. */

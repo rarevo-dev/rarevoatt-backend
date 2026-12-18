@@ -71,7 +71,7 @@ export class EmployeesController {
       brk += r.breakMinutes; extraBreak += r.extraBreakMinutes; exits += r.exitCount; exitMin += r.exitMinutes;
       const l = lateBalance(r, rules); late += l.late; lateMadeUp += l.madeUp; lateRemaining += l.remaining;
       if (r.wfh || r.status === 'WFH') wfh++; if (r.shortHours) short++;
-      if (r.status === 'ABSENT') r.leaveDeduct === 'LEAVE' ? absentLeave++ : absentLop++;
+      if (r.status === 'ABSENT') { const w = r.leaveHalf ? 0.5 : 1; if (r.leaveDeduct === 'LEAVE') absentLeave += w; else absentLop += w; }
     }
     const pick = (t: any) => month ? t.months[month - 1] : null;
     const leaveUsed = leave.types.reduce((a: number, t: any) => a + (month ? pick(t).used : t.used), 0);

@@ -272,6 +272,7 @@ model AttendanceRecord {
   extraBreakMinutes  Int                    @default(0) // break beyond the allowed break
   shortHours         Boolean                @default(false) // worked less than the full-day minutes (but not a half day)
   wfh                Boolean                @default(false) // worked from home (approved request), checked in from home
+  leaveHalf          String? // approved half-day leave: FIRST | SECOND. Half the hours are needed that day
   longExitAlertAt    DateTime? // last "out too long" alert for this day
   statusOverride     AttendanceStatus? // status set by an admin; wins over the calculated one
   adjustNote         String? // admin's note for the change
@@ -431,6 +432,7 @@ model LeaveRequest {
   toDate      DateTime    @db.Date
   reason      String?
   dates       DateTime[]  @db.Date // the chosen days (may be non-continuous)
+  half        String? // FIRST | SECOND half of each day (counts 0.5); null = full days
   paidDays    Float       @default(0)
   lopDays     Float       @default(0)
   lopDates    DateTime[]  @db.Date

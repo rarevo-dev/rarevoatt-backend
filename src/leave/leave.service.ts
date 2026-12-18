@@ -6,6 +6,9 @@ const iso = (d: Date) => d.toISOString().slice(0, 10);
 const monthOf = (d: string) => +d.slice(5, 7); // 1..12
 export const r2 = (n: number) => Math.round(n * 100) / 100;
 
+/** A day of this request counts 0.5 for half-day leave, otherwise 1. */
+export const dayWeight = (r: { half?: string | null }) => (r.half ? 0.5 : 1);
+
 /** Every day of a request: the chosen dates, or the from–to range for older requests. */
 export function requestDates(r: { dates?: Date[] | null; fromDate: Date; toDate: Date }): string[] {
   if (r.dates?.length) return r.dates.map(iso).sort();
@@ -150,18 +153,18 @@ export class LeaveService {
     const used = Array(13).fill(0), lop = Array(13).fill(0), extra = Array(13).fill(0), wfh = Array(13).fill(0);
     for (const r of reqs) {
       const lopSet = new Set((r.lopDates || []).map(iso));
-      const days = (await this.workingDays(employeeId, requestDates(r))).filter(d => d.startsWith(String(year)));
+      const days = (await this.workingDays(employeeId, requestDates(r))).filter(d => d.startsWith(String(year))), w = dayWeight(r);
       for (const d of days) {
         const m = monthOf(d);
         if (r.kind === 'WFH') wfh[m]++;
-        else if (lopSet.has(d)) lop[m]++;
-        else if (r.kind === 'EXTRA') extra[m]++;
-        else used[m]++;
+        else if (lopSet.has(d)) lop[m] += w;
+        else if (r.kind === 'EXTRA') extra[m] += w;
+        else used[m] += w;
       }
     }
     // Absent days that used a leave come out of the pool; absent loss-of-pay days are counted separately.
-    const abs = await this.prisma.attendanceRecord.findMany({ where: { employeeId, status: 'ABSENT', leaveDeduct: 'LEAVE', date: { gte: from, lte: to } }, select: { date: true } });
-    for (const a of abs) used[monthOf(iso(a.date))]++;
+    const abs = await this.prisma.attendanceRecord.findMany({ where: { employeeId, status: 'ABSENT', leaveDeduct: 'LEAVE', date: { gte: from, lte: to } }, select: { date: true, leaveHalf: true } });
+    for (const a of abs) used[monthOf(iso(a.date))] += a.leaveHalf ? 0.5 : 1; // the other half is leave already
     return { used, lop, extra, wfh };
   }
 
@@ -187,12 +190,12 @@ export class LeaveService {
   }
 
   /** Splits days into paid (from the pool) and loss of pay, using what each month still allows. */
-  async split(employeeId: string, dates: string[], excludeRequestId?: string) {
+  async split(employeeId: string, dates: string[], excludeRequestId?: string, weight = 1) {
     const days = await this.workingDays(employeeId, dates);
     const paid: string[] = [], lop: string[] = [];
     const { effective: pol } = await this.policyFor(employeeId);
-    // A day is paid when the month has a full day left, or (negative balance allowed) when it stays above the limit.
-    const canPay = (rem: number) => rem >= 1 - 1e-9 || (!!pol.allowNegative && rem - 1 >= -(pol.maxNegative ?? Infinity) - 1e-9);
+    // A day (or half day: weight 0.5) is paid when the month has that much left, or (negative balance allowed) when it stays above the limit.
+    const canPay = (rem: number) => rem >= weight - 1e-9 || (!!pol.allowNegative && rem - weight >= -(pol.maxNegative ?? Infinity) - 1e-9);
     const byYear = new Map<number, string[]>();
     for (const d of days) byYear.set(+d.slice(0, 4), [...(byYear.get(+d.slice(0, 4)) || []), d]);
     let before = 0; // paid days of this request in the year before
@@ -201,7 +204,7 @@ export class LeaveService {
       for (const d of ds) {
         const months = await this.balance(employeeId, year, extra, excludeRequestId, before);
         const m = monthOf(d);
-        if (canPay(months[m - 1].remaining)) { paid.push(d); extra[m] = (extra[m] || 0) + 1; } else lop.push(d);
+        if (canPay(months[m - 1].remaining)) { paid.push(d); extra[m] = (extra[m] || 0) + weight; } else lop.push(d);
       }
       before = Object.values(extra).reduce((a, n) => a + n, 0);
     }
@@ -253,7 +256,7 @@ export class LeaveService {
     const [months, reqs, absents, adjustments, { effective }] = await Promise.all([
       this.balance(employeeId, year),
       this.prisma.leaveRequest.findMany({ where: { employeeId, status: 'APPROVED', kind: { not: 'WFH' }, fromDate: { lte: to }, toDate: { gte: from } }, include: { leaveType: true } }),
-      this.prisma.attendanceRecord.findMany({ where: { employeeId, status: 'ABSENT', date: { gte: from, lte: to } }, select: { date: true, leaveDeduct: true } }),
+      this.prisma.attendanceRecord.findMany({ where: { employeeId, status: 'ABSENT', date: { gte: from, lte: to } }, select: { date: true, leaveDeduct: true, leaveHalf: true } }),
       this.prisma.leaveAdjustment.findMany({ where: { employeeId, year }, orderBy: { createdAt: 'asc' } }),
       this.policyFor(employeeId),
     ]);
@@ -271,13 +274,13 @@ export class LeaveService {
     for (const r of reqs) {
       const lopSet = new Set((r.lopDates || []).map(iso));
       for (const d of (await this.workingDays(employeeId, requestDates(r))).filter(x => x.startsWith(String(year)))) {
-        const name = r.kind === 'EXTRA' ? `Extra leave (${r.leaveType?.name || 'Other'})` : r.leaveType?.name || 'Leave';
+        const w = dayWeight(r), name = (r.half ? 'Half day: ' : '') + (r.kind === 'EXTRA' ? `Extra leave (${r.leaveType?.name || 'Other'})` : r.leaveType?.name || 'Leave');
         if (lopSet.has(d)) lines.push({ date: d, kind: 'LOP', label: `${name}: loss of pay`, days: 0, ref: r.id });
         else if (r.kind === 'EXTRA') lines.push({ date: d, kind: 'EXTRA', label: `${name}: paid, not from the balance`, days: 0, ref: r.id });
-        else lines.push({ date: d, kind: 'LEAVE', label: name, days: -1, ref: r.id });
+        else lines.push({ date: d, kind: 'LEAVE', label: name, days: -w, ref: r.id });
       }
     }
-    for (const a of absents) lines.push(a.leaveDeduct === 'LEAVE' ? { date: iso(a.date), kind: 'ABSENT', label: 'Absent: one leave used', days: -1 } : { date: iso(a.date), kind: 'LOP', label: 'Absent: loss of pay', days: 0 });
+    for (const a of absents) lines.push(a.leaveDeduct === 'LEAVE' ? { date: iso(a.date), kind: 'ABSENT', label: a.leaveHalf ? 'Absent in the other half: half a leave used' : 'Absent: one leave used', days: a.leaveHalf ? -0.5 : -1 } : { date: iso(a.date), kind: 'LOP', label: 'Absent: loss of pay', days: 0 });
     for (const mb of months) if (mb.month < lastMonth && mb.lapsed > 1e-9) lines.push({ date: `${ym(mb.month)}-${new Date(Date.UTC(year, mb.month, 0)).getUTCDate()}`, kind: 'LAPSE', label: 'Unused days lapsed (carry forward off)', days: -mb.lapsed });
     const order: Record<string, number> = { CREDIT: 0, ADJUST: 1, TAKEN: 1, LEAVE: 2, EXTRA: 2, ABSENT: 2, LOP: 2, LAPSE: 3, YEAR_END: 4 };
     lines.sort((x, y) => x.date.localeCompare(y.date) || order[x.kind] - order[y.kind]);
@@ -322,13 +325,14 @@ export class LeaveService {
     const [{ effective, override, global, policyName }, months, holidays, absent, pendingReqs, approved] = await Promise.all([
       this.policyFor(employeeId), this.balance(employeeId, year),
       this.prisma.holiday.findMany({ where: { date: { gte: from, lte: to } }, orderBy: { date: 'asc' } }),
-      this.prisma.attendanceRecord.findMany({ where: { employeeId, status: 'ABSENT', date: { gte: from, lte: to } }, select: { leaveDeduct: true } }),
+      this.prisma.attendanceRecord.findMany({ where: { employeeId, status: 'ABSENT', date: { gte: from, lte: to } }, select: { leaveDeduct: true, leaveHalf: true } }),
       this.prisma.leaveRequest.count({ where: { employeeId, status: 'PENDING' } }),
       this.prisma.leaveRequest.findMany({ where: { employeeId, status: 'APPROVED', kind: { not: 'WFH' }, fromDate: { lte: to }, toDate: { gte: from } }, include: { leaveType: true } }),
     ]);
     const cur = this.curMonth(year);
     const t = yearTotals(months, cur, !!effective.allowNegative);
-    const absentLop = absent.filter(a => a.leaveDeduct !== 'LEAVE').length;
+    const days = (l: { leaveHalf: string | null }[]) => l.reduce((n, a) => n + (a.leaveHalf ? 0.5 : 1), 0);
+    const absentDays = days(absent), absentLop = days(absent.filter(a => a.leaveDeduct !== 'LEAVE'));
     const byReason: Record<string, number> = {};
     for (const r of approved) byReason[r.leaveType?.name || 'Leave'] = (byReason[r.leaveType?.name || 'Leave'] || 0) + r.paidDays;
     const monthly = r2(effective.monthly ?? effective.yearly / 12);
@@ -342,7 +346,7 @@ export class LeaveService {
       extraPaid: t.extraPaid, wfhDays: t.wfh, requestLop: t.lop,
       holidays: holidays.length, holidayList: holidays.map(h => ({ name: h.name, date: iso(h.date) })),
       pendingRequests: pendingReqs, byReason,
-      absentDays: absent.length, absentUsedLeave: absent.length - absentLop, absentLop,
+      absentDays, absentUsedLeave: absentDays - absentLop, absentLop,
       months: displayMonths(months),
       // Kept for app versions before the single pool.
       types: [{ id: 'pool', name: 'Leave', yearly: effective.yearly, monthly, monthlyLimit: effective.monthlyLimit, carryForward: effective.carryForward, forAbsence: true, used: t.used, lop: t.lop, remainingThisMonth: t.remainingThisMonth, remainingYear: t.remainingYear, months: displayMonths(months) }],

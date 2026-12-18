@@ -12,7 +12,7 @@ const at = (m: number) => ({ latitude: 17.4 + (100 + m) / 111320, longitude: 78.
 const IN = { latitude: 17.4, longitude: 78.4 }, FAR = at(1000), NEAR = at(60);
 const SHIFT = { startTime: '10:00', endTime: '18:00', graceMinutes: 10, lateAfterMinutes: 10, breakMinutes: 60, breakPaid: true, maxExitMinutes: 30, maxExitsPerDay: null, exitDelayMinutes: 15, minWorkMinutes: 480, halfDayMinutes: 240, overtimeAfterMin: 540, weeklyOffDays: [], verifyMethod: 'EITHER', autoArrivalTime: true };
 
-function setup(o: { rec?: any; shift?: any; detection?: any; visits?: [string, string][]; settings?: any; wifi?: boolean } = {}) {
+function setup(o: { rec?: any; shift?: any; detection?: any; visits?: [string, string][]; settings?: any; wifi?: boolean; half?: string } = {}) {
   const date = new Date(DAY + 'T00:00:00Z'), shift = { ...SHIFT, ...o.shift };
   const office = { id: 'o1', name: 'Office', timezone: 'Asia/Kolkata', detection: o.detection, geofence: { ...IN, radiusM: 100 } };
   const e: any = { id: 'e1', name: 'A', employeeCode: 'E1', active: true, officeId: 'o1', office, shift, attendanceRules: null };
@@ -29,7 +29,7 @@ function setup(o: { rec?: any; shift?: any; detection?: any; visits?: [string, s
   const prisma: any = {
     employee: { findUnique: async () => e, findUniqueOrThrow: async () => e },
     setting: { findMany: async () => Object.entries(o.settings || {}).map(([key, value]) => ({ key, value })), findUnique: async () => null },
-    attendanceAdjustment: none, leaveRequest: none, holiday: none, deviceRegistration: { count: async () => 1 },
+    attendanceAdjustment: none, leaveRequest: { findFirst: async ({ where }: any) => (o.half && where.half?.not === null ? { half: o.half } : null), findMany: async () => [] }, holiday: none, deviceRegistration: { count: async () => 1 },
     officeWifi: { findMany: async () => (o.wifi ? [{ bssid: 'aa:bb:cc:dd:ee:ff', publicIp: null }] : []) },
     clientVisit: { findMany: async () => visits, findFirst: async ({ where }: any) => visits.find(v => v.fromAt <= where.fromAt.lte && v.toAt >= where.toAt.gte) ?? null },
     notification: { count: async ({ where }: any) => S.notes.filter((n: any) => n.type === where.type).length, findMany: async ({ where }: any) => S.notes.filter((n: any) => n.type === where.type).reverse() },
@@ -57,7 +57,8 @@ function setup(o: { rec?: any; shift?: any; detection?: any; visits?: [string, s
     try { return (await svc.zone('e1', { at: T, ...p, accuracyM: 12, ...x } as any)).action; } finally { Date.now = real; }
   };
   const sessions = async (now: Date) => (await svc.sessions(S.r, shift, 'Asia/Kolkata', now)).map(s => [s.type, s.minutes, s.status]);
-  return { S, svc, go, sessions };
+  const parts = (now: Date) => svc.partsOf(S.r, visits, shift, 'Asia/Kolkata', 480, now).map(p => [p.kind, p.minutes]);
+  return { S, svc, go, sessions, parts };
 }
 const kinds = (x: any) => x.S.flags.map((f: any) => f.kind).sort();
 
@@ -140,6 +141,23 @@ const kinds = (x: any) => x.S.flags.map((f: any) => f.kind).sort();
   x = await morning('10:00'); await assert.rejects(x.svc.punch('e1', { type: 'CHECK_IN', at: t('10:20'), ...IN } as any), /Confirm with fingerprint/); assert.equal(x.S.r, null);
   // The old way can be switched back on.
   x = await morning('10:00', { mustVerifyCheckIn: false }); await x.svc.autoCheckIns(t('10:05')); assert.equal(x.S.r.verifyStatus, 'UNVERIFIED');
+
+  // The day in parts: 10-13 worked, 13-14 client visit, never came back: 14-18 is loss of pay.
+  x = setup({ visits: [['13:00', '14:00']] }); await x.go('13:00', FAR);
+  assert.deepEqual(x.parts(t('15:00')), [['WORK', 180], ['VISIT', 60], ['OUT', 60]]); // not finished yet: just out
+  await x.svc.endVisits(t('14:15')); assert.equal(+x.S.r.checkOut, +t('14:00')); assert.equal(x.S.r.workMinutes, 240);
+  assert.deepEqual(x.parts(t('23:00')), [['WORK', 180], ['VISIT', 60], ['LOP', 240]]);
+  // Came back in the evening and made it up: nothing is loss of pay.
+  await x.go('18:30', IN); await x.go('22:30', FAR); assert.equal(x.S.r.workMinutes, 480); assert.deepEqual(x.parts(t('23:00')), [['WORK', 180], ['VISIT', 60], ['OUT', 240], ['EXTRA', 240]]);
+
+  // Half-day leave: 4 h are a full day. First half off: 14:00 is on time, 14:30 is 30 min late. Second half off: may leave at 14:00.
+  const half = async (h: string, arrive: string) => { const m = setup({ rec: null, half: h }); m.S.p = { id: 'p1', employeeId: 'e1', date: new Date(DAY + 'T00:00:00Z'), stage: 'ARRIVED', arrivedAt: t(arrive), distanceM: 20, employee: (await (m.svc as any).prisma.employee.findUnique()) }; await m.svc.punch('e1', { type: 'CHECK_IN', method: 'biometric', at: new Date(+t(arrive) + 60e3), ...IN } as any); return m; };
+  x = await half('FIRST', '14:00'); assert.equal(x.S.r.lateMinutes, 0); await x.go('18:00', FAR);
+  assert.deepEqual([x.S.r.status, x.S.r.workMinutes, x.S.r.leaveHalf], ['PRESENT', 240, 'FIRST']); assert.deepEqual(x.parts(t('23:00')), [['LEAVE', 240], ['WORK', 240]]);
+  x = await half('FIRST', '14:30'); assert.equal(x.S.r.lateMinutes, 30); await x.go('18:00', FAR); assert.equal(x.S.r.status, 'LATE');
+  x = await half('SECOND', '10:00'); await x.go('14:00', FAR); await x.svc.autoClose(t('18:15')); assert.deepEqual([x.S.r.status, x.S.r.workMinutes], ['PRESENT', 240]); assert.deepEqual(x.parts(t('23:00')), [['WORK', 240], ['LEAVE', 240]]);
+  // Less than half of those hours is still a half day.
+  x = await half('SECOND', '10:00'); await x.go('11:30', FAR); await x.svc.autoClose(t('18:15')); assert.equal(x.S.r.status, 'HALF_DAY');
 
   // 20: night shift 22:00-06:00. After midnight it is still the same day; leaving at 06:10 closes it.
   const night = { startTime: '22:00', endTime: '06:00' };

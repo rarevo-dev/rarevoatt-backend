@@ -68,9 +68,9 @@ export async function loadRules(prisma: Pick<PrismaClient, 'employee' | 'setting
  * Late time of a finished day: how much was made up by staying on (worked hours reaching the full day) and how much
  * is still missing. Nothing for a day that became a full Present day (not late any more), one still open, or one that is no longer a working day (absent, leave, holiday).
  */
-export function lateBalance(r: { lateMinutes: number; workMinutes: number; status: string; checkIn: Date | null; checkOut: Date | null }, rules: Pick<Rules, 'minWorkMinutes' | 'lateCoverEvening'>) {
+export function lateBalance(r: { leaveHalf?: string | null; lateMinutes: number; workMinutes: number; status: string; checkIn: Date | null; checkOut: Date | null }, rules: Pick<Rules, 'minWorkMinutes' | 'lateCoverEvening'>) {
   if (!(r.lateMinutes > 0) || !r.checkIn || !r.checkOut || lateSettled(r) || !['LATE', 'HALF_DAY'].includes(r.status)) return { late: 0, madeUp: 0, remaining: 0 };
-  const remaining = rules.lateCoverEvening ? Math.min(r.lateMinutes, Math.max(0, rules.minWorkMinutes - r.workMinutes)) : r.lateMinutes;
+  const remaining = rules.lateCoverEvening ? Math.min(r.lateMinutes, Math.max(0, forDay(rules, r.leaveHalf).minWorkMinutes - r.workMinutes)) : r.lateMinutes;
   return { late: r.lateMinutes, madeUp: r.lateMinutes - remaining, remaining };
 }
 
@@ -82,12 +82,22 @@ export const overFullDay = (workMinutes: number, rules: Pick<DayRules, 'minWorkM
  * waits for the admin unless it is only a few minutes (overtimeMinMinutes). Time that fills the full day is never in
  * here: it always counts. Decided, then more was worked: the admin is asked again.
  */
-export function overtimeOf(r: { date: Date; checkOut: Date | null; workMinutes: number; overtimeStatus?: string | null; overtimeDecidedMin?: number | null }, rules: Pick<Rules, 'minWorkMinutes' | 'overtimeApproval' | 'overtimeApprovalFrom' | 'overtimeMinMinutes'>) {
-  const minutes = overFullDay(r.workMinutes, rules);
+export function overtimeOf(r: { leaveHalf?: string | null; date: Date; checkOut: Date | null; workMinutes: number; overtimeStatus?: string | null; overtimeDecidedMin?: number | null }, rules: Pick<Rules, 'minWorkMinutes' | 'overtimeApproval' | 'overtimeApprovalFrom' | 'overtimeMinMinutes'>) {
+  const minutes = overFullDay(r.workMinutes, forDay(rules, r.leaveHalf));
   if (!minutes || !rules.overtimeApproval || minutes < rules.overtimeMinMinutes || r.date.toISOString().slice(0, 10) < rules.overtimeApprovalFrom) return { minutes, counted: minutes, status: null };
   const decided = r.overtimeStatus && minutes <= (r.overtimeDecidedMin ?? 0) + 5;
   const status = decided ? (r.overtimeStatus as 'APPROVED' | 'REJECTED') : 'PENDING' as const;
   return { minutes, counted: status === 'APPROVED' ? minutes : 0, status };
+}
+
+/** The rules of one day: with an approved half-day leave, half the hours are a full day. */
+export const forDay = <T extends Pick<DayRules, 'minWorkMinutes'> & Partial<DayRules>>(rules: T, leaveHalf?: string | null): T =>
+  leaveHalf ? { ...rules, minWorkMinutes: Math.round(rules.minWorkMinutes / 2), ...(rules.halfDayMinutes != null ? { halfDayMinutes: Math.round(rules.halfDayMinutes / 2) } : {}) } : rules;
+
+/** Shift start and end (minutes) someone has to work, without the half they are on leave. */
+export function workingSpan(t: { start: number; end: number }, leaveHalf?: string | null) {
+  const mid = Math.round((t.start + t.end) / 2);
+  return leaveHalf === 'FIRST' ? { start: mid, end: t.end } : leaveHalf === 'SECOND' ? { start: t.start, end: mid } : t;
 }
 
 export interface DayEvent { type: string; at: Date; source?: string | null; method?: string | null }

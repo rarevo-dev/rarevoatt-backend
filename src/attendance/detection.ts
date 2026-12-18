@@ -44,6 +44,26 @@ export function confidenceOf(s: { inside: boolean; outM: number | null; accuracy
 export interface SessionEvent { id?: string; type: string; at: Date; source?: string | null; method?: string | null; verify?: string | null; confidence?: string | null }
 export interface Session { id: string | null; type: 'NORMAL' | 'ADDITIONAL' | 'VISIT'; in: Date; out: Date | null; minutes: number; inSource: string | null; inMethod: string | null; outSource: string | null; outMethod: string | null; verify: string | null; confidence: string | null; automatic: boolean; status: 'OPEN' | 'CLOSED' }
 
+export interface DayPart { kind: 'WORK' | 'VISIT' | 'EXTRA' | 'LEAVE' | 'OUT' | 'LOP'; from: Date; to: Date; minutes: number }
+/**
+ * The day from shift start to end in one line: worked, client visit, additional time, half-day leave, and the time
+ * missing in between. Missing time is loss of pay (LOP) once the day is finished below its full hours; otherwise it is
+ * just time out. Gaps up to `graceMinutes` are left out.
+ */
+export function dayParts(sessions: Session[], shift: { start: Date; end: Date }, o: { leave?: { from: Date; to: Date } | null; short: boolean; graceMinutes: number; until?: Date }): DayPart[] {
+  const min = (a: Date, b: Date) => Math.round((+b - +a) / 60e3), KIND = { NORMAL: 'WORK', VISIT: 'VISIT', ADDITIONAL: 'EXTRA' } as const;
+  const list: DayPart[] = sessions.map(s => ({ kind: KIND[s.type], from: s.in, to: s.out || new Date(+s.in + s.minutes * 60e3), minutes: s.minutes }));
+  if (!list.length) return [];
+  if (o.leave) list.push({ kind: 'LEAVE', from: o.leave.from, to: o.leave.to, minutes: min(o.leave.from, o.leave.to) });
+  list.sort((a, b) => +a.from - +b.from);
+  const end = o.until && +o.until < +shift.end ? o.until : shift.end, gaps: DayPart[] = [];
+  let at = +shift.start;
+  const gap = (to: number) => { const a = new Date(at), b = new Date(Math.min(to, +end)); if (min(a, b) > o.graceMinutes) gaps.push({ kind: o.short ? 'LOP' : 'OUT', from: a, to: b, minutes: min(a, b) }); };
+  for (const p of list) { if (+p.from > at) gap(+p.from); at = Math.max(at, +p.to); }
+  gap(+end);
+  return [...list, ...gaps].sort((a, b) => +a.from - +b.from);
+}
+
 /**
  * The day's separate working sessions, read from its events (nothing is stored twice, so they always match the
  * history). Leaving the office ends a session and coming back starts the next. A session that runs past the shift end

@@ -6,7 +6,7 @@ import { EventType } from '@prisma/client';
 import { PrismaService } from '../common/prisma.service';
 import { Kind, Principal, User, employeeScope } from '../common/auth.guard';
 import { AttendanceService, PresenceStage, UPLOAD_DIR, deviceTime } from './attendance.service';
-import { companyRules, lateBalance, loadRules, overtimeOf, resolveRules } from './rules';
+import { companyRules, forDay, lateBalance, loadRules, overtimeOf, resolveRules } from './rules';
 import { resolveDetection } from './detection';
 import { calendarLeaves } from '../leave/leave.service';
 import { WebAuthnService } from '../web/web.controller';
@@ -17,7 +17,9 @@ import { Request } from 'express';
 import { Req } from '@nestjs/common';
 import { clientIp } from '../common/wifi';
 
-export function rangeFor(q: { range?: string; from?: string; to?: string }, tz = 'Asia/Kolkata') {
+export function rangeFor(q: { range?: string; from?: string; to?: string; period?: string }, tz = 'Asia/Kolkata') {
+  // period: one month ("YYYY-MM") or year ("YYYY")
+  if (/^20\d{2}(-(0[1-9]|1[0-2]))?$/.test(q.period || '')) { const [y, m] = q.period!.split('-').map(Number); return { gte: new Date(Date.UTC(y, m ? m - 1 : 0, 1)), lte: new Date(Date.UTC(y, m || 12, 0)) }; }
   const today = dateOnly(localParts(new Date(), tz).date);
   const d = (n: number) => new Date(+today + n * 864e5);
   switch (q.range) {
@@ -122,7 +124,7 @@ export class MyAttendanceController {
 
   @Get('calendar')
   calendar(@User() u: Principal, @Query('month') month: string) {
-    return calendarFor(this.prisma, u.id, month);
+    return calendarFor(this.prisma, u.id, month, this.svc);
   }
 
   @Get('hours')
@@ -134,17 +136,19 @@ export class MyAttendanceController {
   }
 }
 
-export async function calendarFor(prisma: PrismaService, employeeId: string, month: string) {
+export async function calendarFor(prisma: PrismaService, employeeId: string, month: string, svc?: AttendanceService) {
   const [y, m] = (month || new Date().toISOString().slice(0, 7)).split('-').map(Number);
   const from = new Date(Date.UTC(y, m - 1, 1)), to = new Date(Date.UTC(y, m, 0));
   const [records, holidays, leaves, events, { rules }] = await Promise.all([
-    prisma.attendanceRecord.findMany({ where: { employeeId, date: { gte: from, lte: to } }, include: { events: { select: { type: true, at: true, verify: true, photo: { select: { id: true, deleted: true } } } }, adjustments: { select: { id: true, fromAt: true, toAt: true, note: true } } } }),
+    prisma.attendanceRecord.findMany({ where: { employeeId, date: { gte: from, lte: to } }, include: { events: { select: { type: true, at: true, verify: true, source: true, method: true, photo: { select: { id: true, deleted: true } } } }, adjustments: { select: { id: true, fromAt: true, toAt: true, note: true } } } }),
     prisma.holiday.findMany({ where: { date: { gte: from, lte: to } } }),
     prisma.leaveRequest.findMany({ where: { employeeId, status: 'APPROVED', fromDate: { lte: to }, toDate: { gte: from } }, include: { leaveType: true } }),
     prisma.companyEvent.findMany({ where: { date: { gte: from, lte: to } }, orderBy: { date: 'asc' } }),
     loadRules(prisma, employeeId),
   ]);
-  return { month: `${y}-${String(m).padStart(2, '0')}`, records: records.map(r => { const l = lateBalance(r, rules); return { ...r, lateMadeUp: l.madeUp, lateRemaining: l.remaining, overMinutes: overtimeOf(r, rules).counted, overtime: overtimeOf(r, rules) }; }), holidays, leaves: calendarLeaves(leaves, from, to), events };
+  const [visits, emp] = svc ? await Promise.all([prisma.clientVisit.findMany({ where: { employeeId, date: { gte: from, lte: to }, status: 'APPROVED' } }), prisma.employee.findUnique({ where: { id: employeeId }, include: { shift: true, office: true } })]) : [[], null];
+  const parts = (r: (typeof records)[number]) => svc?.partsOf(r, visits.filter(v => +v.date === +r.date), emp?.shift, emp?.office?.timezone || 'Asia/Kolkata', rules.minWorkMinutes) ?? [];
+  return { month: `${y}-${String(m).padStart(2, '0')}`, records: records.map(r => { const l = lateBalance(r, rules); return { ...r, lateMadeUp: l.madeUp, lateRemaining: l.remaining, overMinutes: overtimeOf(r, rules).counted, overtime: overtimeOf(r, rules), parts: parts(r) }; }), holidays, leaves: calendarLeaves(leaves, from, to), events };
 }
 
 
@@ -160,7 +164,7 @@ export async function hoursFor(prisma: PrismaService, employeeId: string, period
   else if (p === 'week') { from = new Date(+ref - ((ref.getUTCDay() + 6) % 7) * 864e5); to = new Date(+from + 6 * 864e5); }
   else if (p === 'month') { from = new Date(Date.UTC(ref.getUTCFullYear(), ref.getUTCMonth(), 1)); to = new Date(Date.UTC(ref.getUTCFullYear(), ref.getUTCMonth() + 1, 0)); }
   else { from = new Date(Date.UTC(ref.getUTCFullYear(), 0, 1)); to = new Date(Date.UTC(ref.getUTCFullYear(), 11, 31)); }
-  const recs = await prisma.attendanceRecord.findMany({ where: { employeeId, date: { gte: from, lte: to } }, orderBy: { date: 'asc' }, select: { date: true, checkIn: true, checkOut: true, workMinutes: true, breakMinutes: true, lateMinutes: true, status: true, overtimeStatus: true, overtimeDecidedMin: true } });
+  const recs = await prisma.attendanceRecord.findMany({ where: { employeeId, date: { gte: from, lte: to } }, orderBy: { date: 'asc' }, select: { date: true, checkIn: true, checkOut: true, workMinutes: true, breakMinutes: true, lateMinutes: true, status: true, leaveHalf: true, overtimeStatus: true, overtimeDecidedMin: true } });
   const { rules } = await loadRules(prisma, employeeId);
   const now = Date.now();
   const office = (r: any) => (r.checkIn ? Math.max(0, Math.round(((r.checkOut ? +r.checkOut : now) - +r.checkIn) / 6e4)) : 0);
@@ -190,7 +194,7 @@ export async function lateMonthFor(prisma: PrismaService, where: any, month: str
     prisma.employee.findMany({
       where: { active: true, ...where }, orderBy: { name: 'asc' },
       select: { id: true, name: true, employeeCode: true, attendanceRules: true, shift: true,
-        records: { where: { date: { gte: from, lte: to }, lateMinutes: { gt: 0 } }, orderBy: { date: 'asc' }, select: { date: true, status: true, checkIn: true, checkOut: true, workMinutes: true, lateMinutes: true } } },
+        records: { where: { date: { gte: from, lte: to }, lateMinutes: { gt: 0 } }, orderBy: { date: 'asc' }, select: { date: true, status: true, checkIn: true, checkOut: true, workMinutes: true, lateMinutes: true, leaveHalf: true } } },
     }),
     companyRules(prisma),
   ]);
@@ -242,18 +246,18 @@ export class AttendanceController {
       this.prisma.employee.findMany({
         where: { active: true, ...employeeScope(u), departmentId: departmentId || undefined },
         select: { id: true, name: true, employeeCode: true, photoUrl: true, department: { select: { name: true } }, shift: true, attendanceRules: true,
-          records: { where: { date: { gte: from, lte: to } }, select: { date: true, status: true, checkIn: true, checkOut: true, workMinutes: true, lateMinutes: true, wfh: true, leaveDeduct: true, extraMinutes: true, overtimeStatus: true, overtimeDecidedMin: true } } },
+          records: { where: { date: { gte: from, lte: to } }, select: { date: true, status: true, checkIn: true, checkOut: true, workMinutes: true, lateMinutes: true, wfh: true, leaveDeduct: true, extraMinutes: true, leaveHalf: true, overtimeStatus: true, overtimeDecidedMin: true } } },
         orderBy: { name: 'asc' },
       }),
       this.prisma.holiday.findMany({ where: { date: { gte: from, lte: to } }, select: { date: true, name: true } }),
     ]);
     // Approved leave days, also those still to come (only the chosen dates).
-    const leaves = calendarLeaves(await this.prisma.leaveRequest.findMany({ where: { employeeId: { in: emps.map(e => e.id) }, status: 'APPROVED', kind: { not: 'WFH' }, fromDate: { lte: to }, toDate: { gte: from } }, select: { employeeId: true, dates: true, fromDate: true, toDate: true } }), from, to);
+    const leaves = calendarLeaves(await this.prisma.leaveRequest.findMany({ where: { employeeId: { in: emps.map(e => e.id) }, status: 'APPROVED', kind: { not: 'WFH' }, fromDate: { lte: to }, toDate: { gte: from } }, select: { employeeId: true, dates: true, fromDate: true, toDate: true, half: true } }), from, to);
     const company = await companyRules(this.prisma);
-    const leaveDates = new Map<string, string[]>();
-    for (const l of leaves) leaveDates.set(l.employeeId, [...(leaveDates.get(l.employeeId) || []), l.fromDate.toISOString().slice(0, 10)]);
-    return { from, to, holidays, employees: emps.map(e => ({ leaveDates: leaveDates.get(e.id) || [], id: e.id, name: e.name, employeeCode: e.employeeCode, photoUrl: e.photoUrl, department: e.department?.name, weeklyOffDays: e.shift?.weeklyOffDays ?? [0], minWorkMinutes: e.shift?.minWorkMinutes ?? 480,
-      records: e.records.map(r => { const { rules } = resolveRules(e.shift, company, e.attendanceRules), o = overtimeOf(r, rules); return { ...r, lateRemaining: lateBalance(r, rules).remaining, overMinutes: o.counted, overPending: o.status === 'PENDING' ? o.minutes : 0 }; }) })) };
+    const leaveDates = new Map<string, string[]>(), halfDates = new Map<string, string[]>();
+    for (const l of leaves) (l.half ? halfDates : leaveDates).set(l.employeeId, [...((l.half ? halfDates : leaveDates).get(l.employeeId) || []), l.fromDate.toISOString().slice(0, 10)]);
+    return { from, to, holidays, employees: emps.map(e => ({ leaveDates: leaveDates.get(e.id) || [], halfDates: halfDates.get(e.id) || [], id: e.id, name: e.name, employeeCode: e.employeeCode, photoUrl: e.photoUrl, department: e.department?.name, weeklyOffDays: e.shift?.weeklyOffDays ?? [0], minWorkMinutes: e.shift?.minWorkMinutes ?? 480,
+      records: e.records.map(r => { const { rules } = resolveRules(e.shift, company, e.attendanceRules), o = overtimeOf(r, rules); return { ...r, lateRemaining: lateBalance(r, rules).remaining, overMinutes: o.counted, overPending: o.status === 'PENDING' ? o.minutes : 0, needMinutes: forDay(rules, r.leaveHalf).minWorkMinutes }; }) })) };
   }
 
   @Get('week')
@@ -283,7 +287,7 @@ export class AttendanceController {
       },
       include: { employee: { select: { name: true, employeeCode: true, department: { select: { name: true } } } }, office: { select: { name: true } }, events: { select: { id: true, type: true, at: true, verify: true, distanceM: true, method: true, offline: true, receivedAt: true, wifi: true, photo: { select: { id: true, deleted: true } } } } },
       orderBy: [{ date: 'desc' }, { checkIn: 'asc' }],
-      take: 1000,
+      take: q.period ? undefined : 1000,
     });
   }
 
@@ -316,7 +320,7 @@ export class AttendanceController {
     const ids = emps.map(e => e.id);
     const [records, leaves, holiday] = await Promise.all([
       this.prisma.attendanceRecord.findMany({ where: { date: d, employeeId: { in: ids } }, select: { employeeId: true, status: true, checkIn: true, wfh: true, leaveDeduct: true } }),
-      this.prisma.leaveRequest.findMany({ where: { employeeId: { in: ids }, status: 'APPROVED', OR: [{ dates: { has: d } }, { dates: { isEmpty: true }, fromDate: { lte: d }, toDate: { gte: d } }] }, select: { employeeId: true, kind: true } }),
+      this.prisma.leaveRequest.findMany({ where: { employeeId: { in: ids }, status: 'APPROVED', half: null, OR: [{ dates: { has: d } }, { dates: { isEmpty: true }, fromDate: { lte: d }, toDate: { gte: d } }] }, select: { employeeId: true, kind: true } }),
       this.prisma.holiday.findUnique({ where: { date: d } }),
     ]);
     const rec = new Map(records.map(r => [r.employeeId, r]));
@@ -347,7 +351,7 @@ export class AttendanceController {
   @Get('calendar/:employeeId')
   async calendar(@User() u: Principal, @Param('employeeId') id: string, @Query('month') month: string) {
     if (!(await this.prisma.employee.findFirst({ where: { id, ...employeeScope(u) } }))) throw new NotFoundException();
-    return calendarFor(this.prisma, id, month);
+    return calendarFor(this.prisma, id, month, this.svc);
   }
 
   /** Streams a private selfie; only for admins within scope. Token may be passed as ?token= for <img>. */
