@@ -69,7 +69,7 @@ export class AttendanceService implements OnApplicationBootstrap {
       rec.events ? Promise.resolve(rec.events) : this.prisma.attendanceEvent.findMany({ where: { recordId: rec.id }, select: { type: true, at: true, source: true, method: true } }),
       this.prisma.clientVisit.findMany({ where: { employeeId: rec.employeeId, date: rec.date, status: 'APPROVED' } }),
     ]);
-    return computeDay(events, rec.checkIn, rec.checkIn ? rec.checkOut || now : null, visits, { ...rules, coverLate: rules.lateCoverEvening && (rec.lateMinutes || 0) > 0 }, manual, now);
+    return computeDay(events, rec.checkIn, rec.checkIn ? rec.checkOut || now : null, visits, { ...rules, coverLate: rules.lateCoverEvening }, manual, now);
   }
 
   /**
@@ -90,11 +90,49 @@ export class AttendanceService implements OnApplicationBootstrap {
         const { rules } = await loadRules(this.prisma, r.employeeId);
         if (rules.lateCoverEvening && d.workMinutes >= rules.minWorkMinutes) late = false;
       }
+      const missing = await this.missingTime(r, d.workMinutes);
+      if (missing != null) { data.lateMinutes = missing; late = missing > 0; }
       data.status = d.halfDay ? 'HALF_DAY' : late ? 'LATE' : 'PRESENT';
     }
     if (d && !open && !r.checkIn && !r.statusOverride && d.workMinutes === 0) delete data.status;
     if (data.status && data.status !== 'ABSENT' && r.leaveDeduct && r.status === 'ABSENT') data.leaveDeduct = null; // not absent any more: leave / LOP given back
     return this.prisma.attendanceRecord.update({ where: { id: recordId }, data });
+  }
+
+  /**
+   * After midnight a day is final: hours below the full day make it late by the missing time, also for someone who
+   * arrived on time. A few minutes within the shift's late allowance do not count for someone who arrived on time.
+   * Null = the rule does not apply: day not over or before it started (setting shortDayLateFrom), no check-in, making up
+   * late time switched off, or the day was a weekly off, holiday or approved leave.
+   */
+  private async missingTime(r: { id: string; employeeId: string; date: Date; checkIn: Date | null; lateMinutes: number; events: { type: string }[] }, workMinutes: number, now = new Date()): Promise<number | null> {
+    const day = r.date.toISOString().slice(0, 10);
+    if (!r.checkIn || day < String(await this.leave.setting<any>('shortDayLateFrom', '2026-12-18'))) return null;
+    if (r.events.filter(x => x.type.startsWith('EXTRA')).pop()?.type === 'EXTRA_IN') return null; // additional hours not closed yet
+    const e = await this.prisma.employee.findUnique({ where: { id: r.employeeId }, include: { shift: true, office: true } });
+    if (localParts(now, e?.office?.timezone || 'Asia/Kolkata').date <= day) return null;
+    const { rules } = await loadRules(this.prisma, r.employeeId);
+    if (!rules.lateCoverEvening || (e?.shift?.weeklyOffDays ?? [0]).includes(r.date.getUTCDay())) return null;
+    if (await this.prisma.holiday.findUnique({ where: { date: r.date } })) return null;
+    if (await this.prisma.leaveRequest.findFirst({ where: { employeeId: r.employeeId, status: 'APPROVED', kind: { not: 'WFH' }, OR: [{ dates: { has: r.date } }, { dates: { isEmpty: true }, fromDate: { lte: r.date }, toDate: { gte: r.date } }] } })) return null;
+    const missing = Math.max(0, rules.minWorkMinutes - workMinutes);
+    return r.lateMinutes > 0 || missing > (e?.shift?.graceMinutes ?? 10) ? missing : 0;
+  }
+
+  /** Every 15 min: closed days of the last 3 days that are below the full hours get their late time once the day is over. */
+  @Cron('*/15 * * * *')
+  async settleShortDays(now = new Date()) {
+    const rows = await this.prisma.attendanceRecord.findMany({
+      where: { date: { gte: new Date(+now - 4 * 864e5) }, statusOverride: null, checkIn: { not: null }, checkOut: { not: null }, OR: [{ shortHours: true }, { status: 'HALF_DAY' }] },
+      include: { events: { orderBy: { at: 'asc' }, select: { type: true } } },
+    });
+    let n = 0;
+    for (const r of rows) {
+      const missing = await this.missingTime(r, r.workMinutes, now);
+      if (missing == null || missing === r.lateMinutes) continue;
+      await this.recompute(r.id); n++;
+    }
+    return n;
   }
 
   /** Records a check-in / check-out (and break) event. Idempotent on clientId. */
@@ -533,7 +571,7 @@ export class AttendanceService implements OnApplicationBootstrap {
       await this.notify.toAdmins('zone_back', `${e.name} is back in the office`, `${e.employeeCode} came back at ${time}, ${mins} min after checking out. Checked in again automatically.`);
       await this.notify.toEmployee(employeeId, 'auto_break_end', `Checked in again at ${time}`, `Welcome back. You were out ${mins} min (not counted as work). No fingerprint needed.`);
       emit('BREAK_END');
-    } else if (insideNow && !inExtra && afterEnd && local.minutes < (await this.extraEnd(rec.lateMinutes)) && (await this.leave.setting('extraHoursEnabled', true))) {
+    } else if (insideNow && !inExtra && afterEnd && local.minutes < (await this.extraEnd(rec)) && (await this.leave.setting('extraHoursEnabled', true))) {
       await add('EXTRA_IN', 'auto');
       action = 'extra_start';
       await this.notify.toAdmins('extra_start', `${e.name} came back after the shift`, `${e.employeeCode} is back in the office at ${time}. Counting extra hours.`);
@@ -587,9 +625,9 @@ export class AttendanceService implements OnApplicationBootstrap {
     return { configured, match, anywhere: e.anywhereAccess };
   }
 
-  /** Minute of the day additional hours stop: setting extraHoursEndTime, or midnight for someone making up late time. */
-  private async extraEnd(lateMinutes: number) {
-    if (lateMinutes > 0 && (await this.leave.setting<any>('lateCoverEvening', true)) !== false) return 1440;
+  /** Minute of the day additional hours stop: setting extraHoursEndTime, or midnight for someone who came late or is below the full hours. */
+  private async extraEnd(r: { lateMinutes: number; shortHours: boolean; status: string }) {
+    if ((r.lateMinutes > 0 || r.shortHours || r.status === 'HALF_DAY') && (await this.leave.setting<any>('lateCoverEvening', true)) !== false) return 1440;
     return hm(String(await this.leave.setting<any>('extraHoursEndTime', '20:00')) || '20:00');
   }
 
@@ -629,7 +667,7 @@ export class AttendanceService implements OnApplicationBootstrap {
    * - no GPS / office WiFi report for `extraHoursGpsMinutes` (default 30): they end at the last report from the
    *   office (only the time the phone confirmed counts);
    * - the end time (setting extraHoursEndTime, default 20:00) or the next day: they end there at the latest.
-   *   Someone who came late can make up the time until midnight (setting lateCoverEvening).
+   *   Someone who came late or is below the full hours can make up the time until midnight (setting lateCoverEvening).
    */
   @Cron('*/5 * * * *')
   async endExtraHours(now = new Date()) {
@@ -645,7 +683,7 @@ export class AttendanceService implements OnApplicationBootstrap {
       if (!x) continue;
       const tz = r.employee.office?.timezone || 'Asia/Kolkata', l = localParts(now, tz);
       const day = r.date.toISOString().slice(0, 10);
-      const endAt = await this.extraEnd(r.lateMinutes);
+      const endAt = await this.extraEnd(r);
       const cutoff = zonedTime(day, l.date > day ? Math.max(endAt, 23 * 60 + 59) : endAt, tz);
       let at: Date, note: string;
       if (x.leftAt) { at = x.leftAt; note = 'lost'; }

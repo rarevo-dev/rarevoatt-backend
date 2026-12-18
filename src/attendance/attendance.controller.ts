@@ -121,7 +121,7 @@ export async function calendarFor(prisma: PrismaService, employeeId: string, mon
     prisma.companyEvent.findMany({ where: { date: { gte: from, lte: to } }, orderBy: { date: 'asc' } }),
     loadRules(prisma, employeeId),
   ]);
-  return { month: `${y}-${String(m).padStart(2, '0')}`, records: records.map(r => { const l = lateBalance(r, rules); return { ...r, lateMadeUp: l.madeUp, lateRemaining: l.remaining }; }), holidays, leaves: calendarLeaves(leaves, from, to), events };
+  return { month: `${y}-${String(m).padStart(2, '0')}`, records: records.map(r => { const l = lateBalance(r, rules); return { ...r, lateMadeUp: l.madeUp, lateRemaining: l.remaining, overMinutes: Math.max(0, r.workMinutes - rules.minWorkMinutes) }; }), holidays, leaves: calendarLeaves(leaves, from, to), events };
 }
 
 

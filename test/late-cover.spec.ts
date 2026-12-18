@@ -11,7 +11,7 @@ const shift = { startTime: '10:00', endTime: '18:00', breakMinutes: 60, breakPai
 const extra = (a: string, b?: string) => [{ type: 'EXTRA_IN', at: t(a) }, ...(b ? [{ type: 'EXTRA_OUT', at: t(b) }] : [])];
 
 /** The real service on a small in-memory record. */
-function setup(rec: any, settings: Record<string, any> = {}) {
+function setup(rec: any, settings: Record<string, any> = {}, other: any = {}) {
   const r = { id: 'r1', employeeId: 'e1', date: new Date('2026-12-16T00:00:00Z'), status: 'WORKING', statusOverride: null, leaveDeduct: null, events: [], ...rec };
   const rows = Object.entries(settings).map(([key, value]) => ({ key, value }));
   const desc = () => ({ ...r, events: r.events.filter((e: any) => e.type.startsWith('EXTRA')).sort((a: any, b: any) => +b.at - +a.at).slice(0, 1), employee: { name: 'A', employeeCode: 'E1', office: null } });
@@ -21,8 +21,9 @@ function setup(rec: any, settings: Record<string, any> = {}) {
     attendanceAdjustment: { findMany: async () => [] }, clientVisit: { findMany: async () => [] },
     presence: { findUnique: async () => ({ zoneInside: true, zoneAt: r.seen }) },
     attendanceEvent: { findMany: async () => r.events, create: async ({ data }: any) => { r.events.push(data); } },
-    attendanceRecord: { findUnique: async () => desc(), findMany: async ({ where }: any) => (!where.status || where.status.in.includes(r.status) ? [desc()] : []), findUniqueOrThrow: async () => r, update: async ({ data }: any) => Object.assign(r, data) },
+    attendanceRecord: { findUnique: async () => desc(), findMany: async ({ where }: any) => (!where.status?.in || where.status.in.includes(r.status) ? [desc()] : []), findUniqueOrThrow: async () => r, update: async ({ data }: any) => Object.assign(r, data) },
     auditLog: { create: async ({ data }: any) => { r.audit = data; } },
+    holiday: { findUnique: async () => null }, leaveRequest: { findFirst: async () => null }, ...other,
     $transaction: (x: any[]) => Promise.all(x),
   };
   const leave: any = { setting: async (k: string, d: any) => settings[k] ?? d };
@@ -96,6 +97,32 @@ function setup(rec: any, settings: Record<string, any> = {}) {
     ({ r, svc } = setup({ ...old, events: ev }, set));
     assert.equal(await svc.settleLateDays(), 0); assert.equal(r.status, 'LATE'); assert.equal(r.workMinutes, 438);
   }
+
+  // Day over (12 am) with less than 8 hours: late by the missing time, also when they came on time.
+  const over = async (rec: any, work: number, settings: any = {}, other: any = {}) => {
+    ({ r, svc } = setup({ checkOut: t('18:00', 14), events: [], date: new Date('2026-12-14T00:00:00Z'), status: 'PRESENT', lateMinutes: 0, shortHours: true, ...rec }, { shortDayLateFrom: '2026-12-14', ...settings }, other));
+    r.workMinutes = work; return svc.settleShortDays();
+  };
+  const on = (hm: string) => t(hm, 14);
+  assert.equal(await over({ checkIn: on('10:00'), checkOut: on('17:00') }, 420), 1); // on time, left 1 h early
+  assert.deepEqual([r.status, r.lateMinutes, r.workMinutes], ['LATE', 60, 420]); assert.equal(lateBalance(r, rules).remaining, 60);
+  assert.equal(await svc.settleShortDays(), 0); // settled once
+  await over({ checkIn: on('10:42'), checkOut: on('17:00'), status: 'LATE', lateMinutes: 42 }, 378); // 42 min late and left 1 h early
+  assert.deepEqual([r.status, r.lateMinutes], ['LATE', 102]);
+  await over({ checkIn: on('10:00'), checkOut: on('13:00'), status: 'HALF_DAY', shortHours: false }, 180);
+  assert.deepEqual([r.status, r.lateMinutes], ['HALF_DAY', 300]);
+  assert.equal(await over({ checkIn: on('10:05') }, 475), 0); assert.equal(r.status, 'PRESENT'); // within the 10 min allowance
+  const early = { checkIn: on('10:00'), checkOut: on('17:00') };
+  assert.equal(await over(early, 420, { shortDayLateFrom: '2026-12-18' }), 0); // before the rule started
+  assert.equal(await over(early, 420, { lateCoverEvening: false }), 0);
+  assert.equal(await over(early, 420, {}, { holiday: { findUnique: async () => ({}) } }), 0);
+  assert.equal(await over(early, 420, {}, { leaveRequest: { findFirst: async () => ({}) } }), 0);
+  assert.equal(await over({ checkIn: t('10:00', 13), checkOut: t('17:00', 13), date: new Date('2026-12-13T00:00:00Z') }, 420, { shortDayLateFrom: '2026-12-01' }), 0); // Sunday
+  ({ r, svc } = setup({ ...early, shortHours: true, status: 'PRESENT', lateMinutes: 0, workMinutes: 420, date: new Date('2026-12-14T00:00:00Z') }, { shortDayLateFrom: '2026-12-14' }));
+  assert.equal(await svc.settleShortDays(on('23:50')), 0); assert.equal(r.status, 'PRESENT'); // before midnight: still time to make it up
+  // On time but left early: additional hours may run until midnight too.
+  ({ r, svc } = setup({ ...run(), checkIn: t('10:00'), checkOut: t('17:00'), shortHours: true, lateMinutes: 0, seen: t('21:00') }));
+  assert.equal(await svc.endExtraHours(t('21:00')), 0);
 
   // What the apps get: no late time on a full day, also while its extra hours run; other days keep it.
   const rec = (status: string, out: any = t('18:00')) => ({ status, lateMinutes: 42, checkIn: t('10:42'), checkOut: out });
