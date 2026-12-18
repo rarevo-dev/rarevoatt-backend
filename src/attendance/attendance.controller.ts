@@ -222,7 +222,11 @@ export class AttendanceController {
       }),
       this.prisma.holiday.findMany({ where: { date: { gte: from, lte: to } }, select: { date: true, name: true } }),
     ]);
-    return { from, to, holidays, employees: emps.map(e => ({ id: e.id, name: e.name, employeeCode: e.employeeCode, photoUrl: e.photoUrl, department: e.department?.name, weeklyOffDays: e.shift?.weeklyOffDays ?? [0], minWorkMinutes: e.shift?.minWorkMinutes ?? 480, records: e.records })) };
+    // Approved leave days, also those still to come (only the chosen dates).
+    const leaves = calendarLeaves(await this.prisma.leaveRequest.findMany({ where: { employeeId: { in: emps.map(e => e.id) }, status: 'APPROVED', kind: { not: 'WFH' }, fromDate: { lte: to }, toDate: { gte: from } }, select: { employeeId: true, dates: true, fromDate: true, toDate: true } }), from, to);
+    const leaveDates = new Map<string, string[]>();
+    for (const l of leaves) leaveDates.set(l.employeeId, [...(leaveDates.get(l.employeeId) || []), l.fromDate.toISOString().slice(0, 10)]);
+    return { from, to, holidays, employees: emps.map(e => ({ leaveDates: leaveDates.get(e.id) || [], id: e.id, name: e.name, employeeCode: e.employeeCode, photoUrl: e.photoUrl, department: e.department?.name, weeklyOffDays: e.shift?.weeklyOffDays ?? [0], minWorkMinutes: e.shift?.minWorkMinutes ?? 480, records: e.records })) };
   }
 
   @Get('week')

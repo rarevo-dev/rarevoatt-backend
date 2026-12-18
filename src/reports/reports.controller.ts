@@ -1,3 +1,4 @@
+import { lateSettled } from '../common/late.interceptor';
 import { Controller, Get, Query, Res } from '@nestjs/common';
 import { Response } from 'express';
 import * as ExcelJS from 'exceljs';
@@ -38,7 +39,7 @@ export class ReportsController {
     const recentEvents = await this.prisma.attendanceEvent.findMany({ where: { employee: scope }, orderBy: { at: 'desc' }, take: 20, include: { employee: { select: { name: true, employeeCode: true, photoUrl: true } } } });
     const exceptions = await this.prisma.attendanceEvent.findMany({ where: { employee: scope, verify: { in: ['OUTSIDE_RADIUS', 'FAILED', 'MANUAL'] }, at: { gte: weekFrom } }, orderBy: { at: 'desc' }, take: 10, include: { employee: { select: { name: true, employeeCode: true } } } });
     return {
-      cards: { total, present, absent: Math.max(0, total - present - onLeave - wfhNotIn), late: c(r => r.lateMinutes > 0), working: c(r => r.checkIn && !r.checkOut), onLeave, wfh, outNow: 0 },
+      cards: { total, present, absent: Math.max(0, total - present - onLeave - wfhNotIn), late: c(r => r.lateMinutes > 0 && !lateSettled(r)), working: c(r => r.checkIn && !r.checkOut), onLeave, wfh, outNow: 0 },
       week, monthly, recentEvents, exceptions,
     };
   }
@@ -50,7 +51,7 @@ export class ReportsController {
       include: { employee: { include: { department: true } }, office: true }, orderBy: [{ date: 'asc' }, { employee: { name: 'asc' } }],
     });
     const m = (n: number) => (n ? `${n}m` : '-');
-    const data = rows.map(r => [r.date.toISOString().slice(0, 10), r.employee.employeeCode, r.employee.name, r.employee.department?.name || '-', r.office?.name || '-', r.status + (r.wfh && r.status !== 'WFH' ? ' (WFH)' : '') + (r.shortHours ? ' (short)' : ''), fmtT(r.checkIn), fmtT(r.checkOut), fmtH(r.workMinutes), m(r.breakMinutes), m(r.extraBreakMinutes), r.exitCount ? `${r.exitCount} (${r.exitMinutes}m)` : '-', fmtH(r.overtimeMin), m(r.lateMinutes)]);
+    const data = rows.map(r => [r.date.toISOString().slice(0, 10), r.employee.employeeCode, r.employee.name, r.employee.department?.name || '-', r.office?.name || '-', r.status + (r.wfh && r.status !== 'WFH' ? ' (WFH)' : '') + (r.shortHours ? ' (short)' : ''), fmtT(r.checkIn), fmtT(r.checkOut), fmtH(r.workMinutes), m(r.breakMinutes), m(r.extraBreakMinutes), r.exitCount ? `${r.exitCount} (${r.exitMinutes}m)` : '-', fmtH(r.overtimeMin), m(lateSettled(r) ? 0 : r.lateMinutes)]);
     const head = ['Date', 'Employee ID', 'Name', 'Department', 'Office', 'Status', 'Check-in', 'Check-out', 'Worked', 'Break', 'Extra break', 'Exits', 'Overtime', 'Late'];
     const name = `attendance-${new Date().toISOString().slice(0, 10)}`;
     if (q.format === 'pdf') {

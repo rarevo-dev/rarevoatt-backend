@@ -1,7 +1,7 @@
 // Run: npx ts-node test/calendar-leaves.spec.ts
 import 'reflect-metadata';
 import * as assert from 'assert';
-import { calendarFor } from '../src/attendance/attendance.controller';
+import { AttendanceController, calendarFor } from '../src/attendance/attendance.controller';
 
 const D = (d: string) => new Date(d + 'T00:00:00Z');
 const req = (from: string, to: string, dates: string[] = [], kind = 'LEAVE') => ({ id: from, kind, dates: dates.map(D), fromDate: D(from), toDate: D(to) });
@@ -31,5 +31,9 @@ async function shown(month: string, leaves: any[]) {
   assert.deepEqual(await shown('2027-01', two), [5]);
   // Work from home on a day between two leave days.
   assert.deepEqual(await shown('2026-12', [req('2026-12-19', '2026-12-29', ['2026-12-19', '2026-12-29']), req('2026-12-23', '2026-12-23', ['2026-12-23'], 'WFH')]), [19, 23, 29]);
+  // Month table of all employees: the same chosen days, per employee.
+  const db: any = { holiday: { findMany: async () => [] }, employee: { findMany: async () => ['e1', 'e2'].map(id => ({ id, name: id, records: [] })) }, leaveRequest: { findMany: async () => [{ ...req('2026-12-19', '2026-12-29', ['2026-12-19', '2026-12-23', '2026-12-29']), employeeId: 'e1' }] } };
+  const grid = await new AttendanceController(null as any, db).range({ kind: 'admin' } as any, '2026-12-01', '2026-12-31');
+  assert.deepEqual(grid.employees.map(e => e.leaveDates), [['2026-12-19', '2026-12-23', '2026-12-29'], []]);
   console.log('calendar leaves: all checks passed');
 })().catch(e => { console.error(e); process.exit(1); });

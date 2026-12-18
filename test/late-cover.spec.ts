@@ -4,6 +4,7 @@ import * as assert from 'assert';
 import { AttendanceService } from '../src/attendance/attendance.service';
 import { lateMonthFor } from '../src/attendance/attendance.controller';
 import { computeDay, lateBalance, resolveRules } from '../src/attendance/rules';
+import { hideSettledLate } from '../src/common/late.interceptor';
 
 const t = (hm: string, day = 16) => new Date(`2026-12-${day}T${hm}:00+05:30`);
 const shift = { startTime: '10:00', endTime: '18:00', breakMinutes: 60, breakPaid: true, maxExitMinutes: 30, maxExitsPerDay: null, exitDelayMinutes: 15, minWorkMinutes: 480, halfDayMinutes: 240, overtimeAfterMin: 540 };
@@ -19,8 +20,9 @@ function setup(rec: any, settings: Record<string, any> = {}) {
     setting: { findMany: async () => rows },
     attendanceAdjustment: { findMany: async () => [] }, clientVisit: { findMany: async () => [] },
     presence: { findUnique: async () => ({ zoneInside: true, zoneAt: r.seen }) },
-    attendanceEvent: { create: async ({ data }: any) => { r.events.push(data); } },
-    attendanceRecord: { findUnique: async () => desc(), findMany: async () => [desc()], findUniqueOrThrow: async () => r, update: async ({ data }: any) => Object.assign(r, data) },
+    attendanceEvent: { findMany: async () => r.events, create: async ({ data }: any) => { r.events.push(data); } },
+    attendanceRecord: { findUnique: async () => desc(), findMany: async ({ where }: any) => (!where.status || where.status.in.includes(r.status) ? [desc()] : []), findUniqueOrThrow: async () => r, update: async ({ data }: any) => Object.assign(r, data) },
+    auditLog: { create: async ({ data }: any) => { r.audit = data; } },
     $transaction: (x: any[]) => Promise.all(x),
   };
   const leave: any = { setting: async (k: string, d: any) => settings[k] ?? d };
@@ -42,7 +44,7 @@ function setup(rec: any, settings: Record<string, any> = {}) {
   // Stayed until 18:42 without checking out: full day, Present.
   ({ r, svc } = setup({ checkIn: t('10:42'), lateMinutes: 42 }));
   await svc.finalize('r1', t('18:42'));
-  assert.equal(r.status, 'PRESENT'); assert.deepEqual(lateBalance(r, rules), { late: 42, madeUp: 42, remaining: 0 });
+  assert.equal(r.status, 'PRESENT'); assert.deepEqual(lateBalance(r, rules), { late: 0, madeUp: 0, remaining: 0 }); // not late any more
 
   // Stayed 20 min: still late, 22 min remaining.
   ({ r, svc } = setup({ checkIn: t('10:42'), lateMinutes: 42 }));
@@ -83,14 +85,33 @@ function setup(rec: any, settings: Record<string, any> = {}) {
   assert.equal((await svc.applyLateCovered({}, ['other'])).length, 0); assert.equal(r.status, 'LATE');
   await svc.applyLateCovered({}, ['r1']);
   assert.equal(r.status, 'PRESENT'); assert.equal(r.workMinutes, 498); assert.equal(r.overtimeMin, 18);
-  // Month list: 1 h late and left at 6 pm = 1 h remaining; 1 h late and stayed till 7 pm = made up; open day not counted.
+  // Old day saved without its extra hours in the worked hours (7 h 18 m + 1 h): counted again, then Present.
+  const old = { status: 'LATE', checkIn: t('10:42'), checkOut: t('18:00'), lateMinutes: 42, extraMinutes: 60, overtimeMin: 60, workMinutes: 438 };
+  ({ r, svc } = setup({ ...old, events: extra('19:00', '20:00') }));
+  assert.equal(await svc.settleLateDays(), 1);
+  assert.equal(r.status, 'PRESENT'); assert.equal(r.workMinutes, 498); assert.equal(r.overtimeMin, 18); assert.equal(r.lateMinutes, 42); assert.equal(r.audit.action, 'attendance.late_covered');
+  assert.equal(await svc.settleLateDays(), 0); // nothing left the second time
+  // Not touched: 20 min extra is not enough; extra hours still running; switched off.
+  for (const [ev, set] of [[extra('19:00', '19:20'), {}], [extra('19:00'), {}], [extra('19:00', '20:00'), { lateCoverEvening: false }]] as any[]) {
+    ({ r, svc } = setup({ ...old, events: ev }, set));
+    assert.equal(await svc.settleLateDays(), 0); assert.equal(r.status, 'LATE'); assert.equal(r.workMinutes, 438);
+  }
+
+  // What the apps get: no late time on a full day, also while its extra hours run; other days keep it.
+  const rec = (status: string, out: any = t('18:00')) => ({ status, lateMinutes: 42, checkIn: t('10:42'), checkOut: out });
+  const sent = hideSettledLate({ records: [rec('PRESENT'), rec('LATE'), rec('HALF_DAY'), rec('WORKING', null)], at: t('10:00') });
+  assert.deepEqual(sent.records.map((x: any) => x.lateMinutes), [0, 42, 42, 42]); assert.ok(sent.at instanceof Date);
+  const live = (to: string) => hideSettledLate([{ record: rec('LATE'), day: computeDay(extra('19:00'), t('10:42'), t('18:00'), [], { ...rules, coverLate: true }, [], t(to)) }])[0].record;
+  assert.equal(live('19:20').lateMinutes, 42); assert.deepEqual([live('19:50').lateMinutes, live('19:50').status], [0, 'PRESENT']);
+
+  // Month list: 1 h late and left at 6 pm = 1 h remaining; 1 h late and stayed till 7 pm = not late; open day not counted.
   const row = (day: number, out: string | null, work: number, status: string) => ({ date: new Date(Date.UTC(2026, 11, day)), status, checkIn: t('11:00', day), checkOut: out ? t(out, day) : null, workMinutes: work, lateMinutes: 60 });
   const db: any = { setting: { findMany: async () => [] }, employee: { findMany: async () => [
     { id: 'a', name: 'A', employeeCode: '1', attendanceRules: null, shift, records: [row(16, '18:00', 420, 'LATE'), row(17, '19:00', 480, 'PRESENT'), row(18, null, 0, 'WORKING')] },
     { id: 'b', name: 'B', employeeCode: '2', attendanceRules: null, shift, records: [] }] } };
   const [a, b] = (await lateMonthFor(db, {}, '2026-12')).employees;
-  assert.deepEqual([a.lateDays, a.late, a.madeUp, a.remaining], [2, 120, 60, 60]);
-  assert.deepEqual(a.days.map(d => d.remaining), [60, 0]);
+  assert.deepEqual([a.lateDays, a.late, a.madeUp, a.remaining], [1, 60, 0, 60]);
+  assert.deepEqual(a.days.map(d => d.remaining), [60]);
   assert.deepEqual([b.lateDays, b.late, b.remaining], [0, 0, 0]);
   console.log('late cover: all checks passed');
 })().catch(e => { console.error(e); process.exit(1); });

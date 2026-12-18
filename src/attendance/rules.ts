@@ -1,4 +1,5 @@
 import { PrismaClient } from '@prisma/client';
+import { lateSettled } from '../common/late.interceptor';
 
 /**
  * Attendance rules for one employee: the shift's values, then company settings, then the employee's own overrides
@@ -59,10 +60,10 @@ export async function loadRules(prisma: Pick<PrismaClient, 'employee' | 'setting
 
 /**
  * Late time of a finished day: how much was made up by staying on (worked hours reaching the full day) and how much
- * is still missing. Nothing for a day still open, or one that is no longer a working day (absent, leave, holiday).
+ * is still missing. Nothing for a day that became a full Present day (not late any more), one still open, or one that is no longer a working day (absent, leave, holiday).
  */
 export function lateBalance(r: { lateMinutes: number; workMinutes: number; status: string; checkIn: Date | null; checkOut: Date | null }, rules: Pick<Rules, 'minWorkMinutes' | 'lateCoverEvening'>) {
-  if (!(r.lateMinutes > 0) || !r.checkIn || !r.checkOut || !['PRESENT', 'LATE', 'HALF_DAY'].includes(r.status)) return { late: 0, madeUp: 0, remaining: 0 };
+  if (!(r.lateMinutes > 0) || !r.checkIn || !r.checkOut || lateSettled(r) || !['LATE', 'HALF_DAY'].includes(r.status)) return { late: 0, madeUp: 0, remaining: 0 };
   const remaining = rules.lateCoverEvening ? Math.min(r.lateMinutes, Math.max(0, rules.minWorkMinutes - r.workMinutes)) : r.lateMinutes;
   return { late: r.lateMinutes, madeUp: r.lateMinutes - remaining, remaining };
 }
@@ -144,6 +145,7 @@ export function computeDay(events: DayEvent[], checkIn: Date | null, end: Date |
     exitCount: exits.length, exitMinutes: min(exitMs), exits, segments, outMinutes, exitIsCheckout: !!r.exitIsCheckout,
     overtimeMin: Math.max(0, shiftWork - r.overtimeAfterMin) + extraMinutes - madeUpByExtra,
     halfDay, shortHours: !halfDay && workMinutes < r.minWorkMinutes,
+    lateCovered: !!r.coverLate && workMinutes >= r.minWorkMinutes, // came late, but the full day is worked
     targetMinutes: r.minWorkMinutes, outNow: spans.some(s => s.open && s.exit), manualMinutes: min(manualMs),
   };
 }

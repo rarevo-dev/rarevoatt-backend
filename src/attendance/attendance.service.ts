@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException, OnApplicationBootstrap } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { promises as fs } from 'fs';
 import * as path from 'path';
@@ -10,6 +10,7 @@ import { dateOnly, haversineM, hm, localParts, zonedTime } from '../common/time'
 import { inZone, outsideBy } from '../common/zone';
 import { normBssid, wifiMatch } from '../common/wifi';
 import { LeaveService } from '../leave/leave.service';
+import { audit } from '../common/audit';
 import { computeDay, loadRules, Rules } from './rules';
 
 export const UPLOAD_DIR = process.env.UPLOAD_DIR || path.resolve('uploads');
@@ -45,7 +46,7 @@ export function deviceTime(captured: Date, deviceNow?: Date, serverNow = new Dat
 }
 
 @Injectable()
-export class AttendanceService {
+export class AttendanceService implements OnApplicationBootstrap {
   constructor(private prisma: PrismaService, private notify: NotificationsService, private leave: LeaveService) {}
 
   private async employee(id: string) {
@@ -316,31 +317,50 @@ export class AttendanceService {
   }
 
   /**
-   * Closed days still marked Late although the worked hours (with the time stayed on) reached the full day. Days with a
-   * status set by an admin are left alone. `where` limits the employees.
+   * Closed days still marked Late (or half day) although the worked hours, with the time stayed on, reached the full
+   * day. Older days did not have their extra hours in the worked hours: those are counted again from their events.
+   * Days with a status set by an admin are left alone. `where` limits the employees.
    */
   async lateCovered(where: any) {
     const rows = await this.prisma.attendanceRecord.findMany({
-      where: { status: 'LATE', statusOverride: null, lateMinutes: { gt: 0 }, checkIn: { not: null }, checkOut: { not: null }, employee: where },
-      include: { employee: { select: { name: true, employeeCode: true } } }, orderBy: [{ date: 'desc' }],
+      where: { status: { in: ['LATE', 'HALF_DAY'] }, statusOverride: null, lateMinutes: { gt: 0 }, checkIn: { not: null }, checkOut: { not: null }, employee: where },
+      include: { events: { where: { type: { in: ['EXTRA_IN', 'EXTRA_OUT'] } }, orderBy: { at: 'desc' }, take: 1 }, employee: { select: { name: true, employeeCode: true } } }, orderBy: [{ date: 'desc' }],
     });
     const rules = new Map<string, Rules>();
-    const out: { id: string; date: Date; name: string; employeeCode: string; checkIn: Date | null; checkOut: Date | null; lateMinutes: number; extraMinutes: number; workMinutes: number; overtimeMin: number }[] = [];
+    const out: { id: string; date: Date; name: string; employeeCode: string; checkIn: Date | null; checkOut: Date | null; lateMinutes: number; extraMinutes: number; workMinutes: number; overtimeMin: number; recount: boolean }[] = [];
     for (const r of rows) {
+      if (r.events[0]?.type === 'EXTRA_IN') continue; // additional hours still running
       if (!rules.has(r.employeeId)) rules.set(r.employeeId, (await loadRules(this.prisma, r.employeeId)).rules);
       const ru = rules.get(r.employeeId)!;
-      if (!ru.lateCoverEvening || r.workMinutes < ru.minWorkMinutes) continue;
+      if (!ru.lateCoverEvening) continue;
+      const base = { id: r.id, date: r.date, name: r.employee.name, employeeCode: r.employee.employeeCode, checkIn: r.checkIn, checkOut: r.checkOut, lateMinutes: r.lateMinutes };
+      if (r.workMinutes < ru.minWorkMinutes) {
+        const d = r.events.length ? await this.dayNumbers({ id: r.id, employeeId: r.employeeId, date: r.date, checkIn: r.checkIn, checkOut: r.checkOut, lateMinutes: r.lateMinutes }) : null;
+        if (d?.lateCovered) out.push({ ...base, extraMinutes: d.extraMinutes, workMinutes: d.workMinutes, overtimeMin: d.overtimeMin, recount: true });
+        continue;
+      }
       // Extra hours that filled the full day are not overtime.
       const madeUp = Math.min(r.extraMinutes, Math.max(0, ru.minWorkMinutes - (r.workMinutes - r.extraMinutes)));
-      out.push({ id: r.id, date: r.date, name: r.employee.name, employeeCode: r.employee.employeeCode, checkIn: r.checkIn, checkOut: r.checkOut, lateMinutes: r.lateMinutes, extraMinutes: r.extraMinutes, workMinutes: r.workMinutes, overtimeMin: Math.max(0, r.overtimeMin - madeUp) });
+      out.push({ ...base, extraMinutes: r.extraMinutes, workMinutes: r.workMinutes, overtimeMin: Math.max(0, r.overtimeMin - madeUp), recount: false });
     }
     return out;
   }
 
-  /** Marks the chosen days from lateCovered() Present. Hours and times are not changed. */
-  async applyLateCovered(where: any, ids: string[]) {
-    const days = (await this.lateCovered(where)).filter(d => ids.includes(d.id));
-    await this.prisma.$transaction(days.map(d => this.prisma.attendanceRecord.update({ where: { id: d.id }, data: { status: 'PRESENT', overtimeMin: d.overtimeMin } })));
+  /** When the server starts and every night: late days with a full day worked become Present, old ones too. */
+  async onApplicationBootstrap() { await this.settleLateDays().catch(err => console.error('settleLateDays failed', err)); }
+
+  @Cron('30 3 * * *')
+  async settleLateDays() {
+    const days = await this.applyLateCovered({});
+    if (days.length) await audit(this.prisma, null, 'attendance.late_covered', undefined, { days: days.map(d => ({ id: d.id, date: d.date, employeeCode: d.employeeCode })) });
+    return days.length;
+  }
+
+  /** Marks days from lateCovered() Present (all, or the chosen ones). Check-in and check-out times are not changed. */
+  async applyLateCovered(where: any, ids?: string[]) {
+    const days = (await this.lateCovered(where)).filter(d => !ids || ids.includes(d.id));
+    for (const d of days.filter(x => x.recount)) await this.recompute(d.id);
+    await this.prisma.$transaction(days.filter(x => !x.recount).map(d => this.prisma.attendanceRecord.update({ where: { id: d.id }, data: { status: 'PRESENT', overtimeMin: d.overtimeMin } })));
     return days;
   }
 
