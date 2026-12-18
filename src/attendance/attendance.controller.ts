@@ -7,6 +7,7 @@ import { PrismaService } from '../common/prisma.service';
 import { Kind, Principal, User, employeeScope } from '../common/auth.guard';
 import { AttendanceService, PresenceStage, UPLOAD_DIR, deviceTime } from './attendance.service';
 import { loadRules } from './rules';
+import { calendarLeaves } from '../leave/leave.service';
 import { WebAuthnService } from '../web/web.controller';
 import { dateOnly, localParts } from '../common/time';
 import { audit } from '../common/audit';
@@ -119,7 +120,7 @@ export async function calendarFor(prisma: PrismaService, employeeId: string, mon
     prisma.leaveRequest.findMany({ where: { employeeId, status: 'APPROVED', fromDate: { lte: to }, toDate: { gte: from } }, include: { leaveType: true } }),
     prisma.companyEvent.findMany({ where: { date: { gte: from, lte: to } }, orderBy: { date: 'asc' } }),
   ]);
-  return { month: `${y}-${String(m).padStart(2, '0')}`, records, holidays, leaves, events };
+  return { month: `${y}-${String(m).padStart(2, '0')}`, records, holidays, leaves: calendarLeaves(leaves, from, to), events };
 }
 
 

@@ -15,6 +15,14 @@ export function requestDates(r: { dates?: Date[] | null; fromDate: Date; toDate:
 }
 
 /**
+ * Requests for a calendar: one entry per leave day between `from` and `to`, with fromDate = toDate = that day.
+ * The apps fill fromDate–toDate, so separately chosen dates (19, 23, 29) must not be sent as one range.
+ */
+export function calendarLeaves<T extends { dates?: Date[] | null; fromDate: Date; toDate: Date }>(reqs: T[], from: Date, to: Date): T[] {
+  return reqs.flatMap(r => requestDates(r).map(d => new Date(d + 'T00:00:00Z')).filter(d => d >= from && d <= to).map(d => ({ ...r, dates: [d], fromDate: d, toDate: d })));
+}
+
+/**
  * The leave pool. `monthly` null = yearly / 12 (divided automatically); a number = that much is added each month
  * until the yearly total is reached. `monthlyLimit` null = no limit.
  */
