@@ -158,9 +158,12 @@ export class LeaveService {
 
   async balance(employeeId: string, year: number, extraUsed: Record<number, number> = {}, excludeRequestId?: string) {
     const { effective } = await this.policyFor(employeeId);
-    // Every employee gets the full yearly total from January. (Employee.joinedAt is when they were added to the app,
-    // not their real joining date, so it is not used to cut the year.) A different amount: per-employee policy.
-    const startMonth = 1;
+    // Leave builds up from the month the company started using RarevoAtt (Setting "leaveStart", default 2026-12):
+    // that year only from that month (2026: December's 1.17), every later year from January.
+    // (Employee.joinedAt is when they were added to the app, not their real joining date, so it is not used.)
+    const start = String(await this.setting<any>('leaveStart', '2026-12'));
+    const sy = +start.slice(0, 4) || 2026, sm = +start.slice(5, 7) || 1;
+    const startMonth = year < sy ? 13 : year === sy ? sm : 1;
     const { used, lop, extra, wfh } = await this.byMonth(employeeId, year, excludeRequestId);
     for (const [m, n] of Object.entries(extraUsed)) used[+m] += n;
     const adjust = Array(13).fill(0);
