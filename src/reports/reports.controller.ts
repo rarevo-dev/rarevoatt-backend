@@ -1,4 +1,5 @@
 import { lateSettled } from '../common/late.interceptor';
+import { overFullDay } from '../attendance/rules';
 import { Controller, Get, Query, Res } from '@nestjs/common';
 import { Response } from 'express';
 import * as ExcelJS from 'exceljs';
@@ -48,10 +49,10 @@ export class ReportsController {
   async export(@User() u: Principal, @Query() q: any, @Res() res: Response) {
     const rows = await this.prisma.attendanceRecord.findMany({
       where: { date: rangeFor(q), status: q.status || undefined, officeId: q.officeId || undefined, employeeId: q.employeeId || undefined, employee: { ...employeeScope(u), departmentId: q.departmentId || undefined } },
-      include: { employee: { include: { department: true } }, office: true }, orderBy: [{ date: 'asc' }, { employee: { name: 'asc' } }],
+      include: { employee: { include: { department: true, shift: true } }, office: true }, orderBy: [{ date: 'asc' }, { employee: { name: 'asc' } }],
     });
     const m = (n: number) => (n ? `${n}m` : '-');
-    const data = rows.map(r => [r.date.toISOString().slice(0, 10), r.employee.employeeCode, r.employee.name, r.employee.department?.name || '-', r.office?.name || '-', r.status + (r.wfh && r.status !== 'WFH' ? ' (WFH)' : '') + (r.shortHours ? ' (short)' : ''), fmtT(r.checkIn), fmtT(r.checkOut), fmtH(r.workMinutes), m(r.breakMinutes), m(r.extraBreakMinutes), r.exitCount ? `${r.exitCount} (${r.exitMinutes}m)` : '-', fmtH(r.overtimeMin), m(lateSettled(r) ? 0 : r.lateMinutes)]);
+    const data = rows.map(r => [r.date.toISOString().slice(0, 10), r.employee.employeeCode, r.employee.name, r.employee.department?.name || '-', r.office?.name || '-', r.status + (r.wfh && r.status !== 'WFH' ? ' (WFH)' : '') + (r.shortHours ? ' (short)' : ''), fmtT(r.checkIn), fmtT(r.checkOut), fmtH(r.workMinutes), m(r.breakMinutes), m(r.extraBreakMinutes), r.exitCount ? `${r.exitCount} (${r.exitMinutes}m)` : '-', fmtH(overFullDay(r.workMinutes, { minWorkMinutes: r.employee.shift?.minWorkMinutes ?? 480 })), m(lateSettled(r) ? 0 : r.lateMinutes)]);
     const head = ['Date', 'Employee ID', 'Name', 'Department', 'Office', 'Status', 'Check-in', 'Check-out', 'Worked', 'Break', 'Extra break', 'Exits', 'Overtime', 'Late'];
     const name = `attendance-${new Date().toISOString().slice(0, 10)}`;
     if (q.format === 'pdf') {

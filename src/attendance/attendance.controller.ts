@@ -6,7 +6,7 @@ import { EventType } from '@prisma/client';
 import { PrismaService } from '../common/prisma.service';
 import { Kind, Principal, User, employeeScope } from '../common/auth.guard';
 import { AttendanceService, PresenceStage, UPLOAD_DIR, deviceTime } from './attendance.service';
-import { lateBalance, loadRules, resolveRules } from './rules';
+import { lateBalance, loadRules, overFullDay, resolveRules } from './rules';
 import { calendarLeaves } from '../leave/leave.service';
 import { WebAuthnService } from '../web/web.controller';
 import { dateOnly, localParts } from '../common/time';
@@ -121,7 +121,7 @@ export async function calendarFor(prisma: PrismaService, employeeId: string, mon
     prisma.companyEvent.findMany({ where: { date: { gte: from, lte: to } }, orderBy: { date: 'asc' } }),
     loadRules(prisma, employeeId),
   ]);
-  return { month: `${y}-${String(m).padStart(2, '0')}`, records: records.map(r => { const l = lateBalance(r, rules); return { ...r, lateMadeUp: l.madeUp, lateRemaining: l.remaining, overMinutes: Math.max(0, r.workMinutes - rules.minWorkMinutes) }; }), holidays, leaves: calendarLeaves(leaves, from, to), events };
+  return { month: `${y}-${String(m).padStart(2, '0')}`, records: records.map(r => { const l = lateBalance(r, rules); return { ...r, lateMadeUp: l.madeUp, lateRemaining: l.remaining, overMinutes: overFullDay(r.workMinutes, rules) }; }), holidays, leaves: calendarLeaves(leaves, from, to), events };
 }
 
 
@@ -137,7 +137,7 @@ export async function hoursFor(prisma: PrismaService, employeeId: string, period
   else if (p === 'week') { from = new Date(+ref - ((ref.getUTCDay() + 6) % 7) * 864e5); to = new Date(+from + 6 * 864e5); }
   else if (p === 'month') { from = new Date(Date.UTC(ref.getUTCFullYear(), ref.getUTCMonth(), 1)); to = new Date(Date.UTC(ref.getUTCFullYear(), ref.getUTCMonth() + 1, 0)); }
   else { from = new Date(Date.UTC(ref.getUTCFullYear(), 0, 1)); to = new Date(Date.UTC(ref.getUTCFullYear(), 11, 31)); }
-  const recs = await prisma.attendanceRecord.findMany({ where: { employeeId, date: { gte: from, lte: to } }, orderBy: { date: 'asc' }, select: { date: true, checkIn: true, checkOut: true, workMinutes: true, breakMinutes: true, lateMinutes: true, overtimeMin: true, status: true } });
+  const recs = await prisma.attendanceRecord.findMany({ where: { employeeId, date: { gte: from, lte: to } }, orderBy: { date: 'asc' }, select: { date: true, checkIn: true, checkOut: true, workMinutes: true, breakMinutes: true, lateMinutes: true, status: true } });
   const { rules } = await loadRules(prisma, employeeId);
   const now = Date.now();
   const office = (r: any) => (r.checkIn ? Math.max(0, Math.round(((r.checkOut ? +r.checkOut : now) - +r.checkIn) / 6e4)) : 0);
@@ -151,7 +151,7 @@ export async function hoursFor(prisma: PrismaService, employeeId: string, period
     const b = buckets.find(x => x.key === k);
     const w = work(r), o = office(r);
     if (b) { b.work += w; b.office += o; if (r.checkIn) b.days++; }
-    totalWork += w; totalOffice += o; breaks += r.breakMinutes || 0; overtime += r.overtimeMin || 0;
+    totalWork += w; totalOffice += o; breaks += r.breakMinutes || 0; overtime += overFullDay(w, rules);
     if (r.checkIn) days++;
     if (r.status === 'LATE') late++;
     const l = lateBalance(r, rules); lateMinutes += l.late; lateMadeUp += l.madeUp; lateRemaining += l.remaining;

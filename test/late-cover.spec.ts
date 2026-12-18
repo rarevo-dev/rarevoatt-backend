@@ -2,7 +2,7 @@
 import 'reflect-metadata';
 import * as assert from 'assert';
 import { AttendanceService } from '../src/attendance/attendance.service';
-import { lateMonthFor } from '../src/attendance/attendance.controller';
+import { hoursFor, lateMonthFor } from '../src/attendance/attendance.controller';
 import { computeDay, lateBalance, resolveRules } from '../src/attendance/rules';
 import { hideSettledLate } from '../src/common/late.interceptor';
 
@@ -140,5 +140,12 @@ function setup(rec: any, settings: Record<string, any> = {}, other: any = {}) {
   assert.deepEqual([a.lateDays, a.late, a.madeUp, a.remaining], [1, 60, 0, 60]);
   assert.deepEqual(a.days.map(d => d.remaining), [60]);
   assert.deepEqual([b.lateDays, b.late, b.remaining], [0, 0, 0]);
+  // Hours page: a week without a full day has nothing over it, whatever the shift's old overtime setting saved.
+  const wk = (day: number, work: number, late: number, status: string) => ({ date: new Date(Date.UTC(2026, 11, day)), checkIn: t('10:00', day), checkOut: new Date(+t('10:00', day) + work * 6e4), workMinutes: work, breakMinutes: 0, lateMinutes: late, overtimeMin: work, status });
+  const week = async (recs: any[]) => hoursFor({ attendanceRecord: { findMany: async () => recs }, employee: { findUnique: async () => ({ attendanceRules: null, shift: { ...shift, overtimeAfterMin: 0 } }) }, setting: { findMany: async () => [] } } as any, 'e1', 'week', '2026-12-18');
+  const days3 = [wk(16, 452, 28, 'LATE'), wk(17, 163, 0, 'HALF_DAY'), wk(18, 462, 0, 'PRESENT')];
+  const h = await week(days3);
+  assert.deepEqual([h.totalWork, h.avgWork, h.days, h.lateDays, h.lateRemaining, h.overtime], [1077, 359, 3, 1, 28, 0]);
+  assert.equal((await week([...days3, wk(19, 540, 0, 'PRESENT')])).overtime, 60);
   console.log('late cover: all checks passed');
 })().catch(e => { console.error(e); process.exit(1); });

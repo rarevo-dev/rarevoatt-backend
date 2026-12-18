@@ -11,7 +11,7 @@ import { inZone, outsideBy } from '../common/zone';
 import { normBssid, wifiMatch } from '../common/wifi';
 import { LeaveService } from '../leave/leave.service';
 import { audit } from '../common/audit';
-import { computeDay, loadRules, Rules } from './rules';
+import { computeDay, loadRules, overFullDay, Rules } from './rules';
 
 export const UPLOAD_DIR = process.env.UPLOAD_DIR || path.resolve('uploads');
 
@@ -377,9 +377,7 @@ export class AttendanceService implements OnApplicationBootstrap {
         if (d?.lateCovered) out.push({ ...base, extraMinutes: d.extraMinutes, workMinutes: d.workMinutes, overtimeMin: d.overtimeMin, recount: true });
         continue;
       }
-      // Extra hours that filled the full day are not overtime.
-      const madeUp = Math.min(r.extraMinutes, Math.max(0, ru.minWorkMinutes - (r.workMinutes - r.extraMinutes)));
-      out.push({ ...base, extraMinutes: r.extraMinutes, workMinutes: r.workMinutes, overtimeMin: Math.max(0, r.overtimeMin - madeUp), recount: false });
+      out.push({ ...base, extraMinutes: r.extraMinutes, workMinutes: r.workMinutes, overtimeMin: overFullDay(r.workMinutes, ru), recount: false });
     }
     return out;
   }

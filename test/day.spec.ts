@@ -28,9 +28,9 @@ d = computeDay(exit('12:00'), t('09:30'), t('12:40'), [], R);
 assert.equal(d.outNow, true); assert.equal(d.exitCount, 1); assert.equal(d.exits[0].back, null); assert.equal(d.exits[0].minutes, 40);
 assert.equal(d.breakLeft, 20); assert.equal(d.workMinutes, 190);
 
-// Extra hours after check-out are added to worked hours (and count as overtime).
+// Extra hours after check-out are added to worked hours (overtime is only what goes beyond the full day).
 d = computeDay([{ type: 'EXTRA_IN', at: t('19:00') }, { type: 'EXTRA_OUT', at: t('20:00') }], t('09:30'), t('12:30'), [], R);
-assert.equal(d.workMinutes, 240); assert.equal(d.halfDay, false); assert.equal(d.overtimeMin, 60); // 3h + 1h extra = 4h worked
+assert.equal(d.workMinutes, 240); assert.equal(d.halfDay, false); assert.equal(d.overtimeMin, 0); // 3h + 1h extra = 4h worked
 
 // Leaving the office = checked out: 9:30-18:30 with 13:00-14:00 out -> 8h worked, the hour out is not paid break.
 d = computeDay([...exit('13:00', '14:00'), { type: 'BREAK_START', at: t('16:00'), source: 'app' }, { type: 'BREAK_END', at: t('16:15'), source: 'app' }], t('09:30'), t('18:30'), [], { ...R, exitIsCheckout: true });

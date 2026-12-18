@@ -68,6 +68,9 @@ export function lateBalance(r: { lateMinutes: number; workMinutes: number; statu
   return { late: r.lateMinutes, madeUp: r.lateMinutes - remaining, remaining };
 }
 
+/** Time worked beyond the full day (8/8 +1h). Read from the worked hours, so days saved under older rules are right too. */
+export const overFullDay = (workMinutes: number, rules: Pick<DayRules, 'minWorkMinutes'>) => Math.max(0, workMinutes - rules.minWorkMinutes);
+
 export interface DayEvent { type: string; at: Date; source?: string | null; method?: string | null }
 export interface Exit { out: Date; back: Date | null; minutes: number; visit: boolean; visitMinutes?: number }
 
@@ -137,13 +140,12 @@ export function computeDay(events: DayEvent[], checkIn: Date | null, end: Date |
   const outMinutes = min(outMs);
   const shiftWork = Math.max(0, span - outMinutes - (r.breakPaid ? extraBreakMinutes : breakMinutes) + min(manualOutside));
   const workMinutes = shiftWork + extraMinutes; // extra hours (after check-out / additional hours) are part of worked hours
-  const madeUpByExtra = r.coverLate ? Math.min(extraMinutes, Math.max(0, r.minWorkMinutes - shiftWork)) : 0;
   const halfDay = workMinutes < r.halfDayMinutes;
   return {
     workMinutes, breakMinutes, visitMinutes, extraMinutes, extraBreakMinutes,
     breakAllowed: r.breakMinutes, breakLeft: Math.max(0, r.breakMinutes - breakMinutes), breakPaid: r.breakPaid,
     exitCount: exits.length, exitMinutes: min(exitMs), exits, segments, outMinutes, exitIsCheckout: !!r.exitIsCheckout,
-    overtimeMin: Math.max(0, shiftWork - r.overtimeAfterMin) + extraMinutes - madeUpByExtra,
+    overtimeMin: overFullDay(workMinutes, r),
     halfDay, shortHours: !halfDay && workMinutes < r.minWorkMinutes,
     lateCovered: !!r.coverLate && workMinutes >= r.minWorkMinutes, // came late, but the full day is worked
     targetMinutes: r.minWorkMinutes, outNow: spans.some(s => s.open && s.exit), manualMinutes: min(manualMs),

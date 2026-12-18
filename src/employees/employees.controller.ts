@@ -5,7 +5,7 @@ import { PrismaService } from '../common/prisma.service';
 import { Kind, Principal, User, employeeScope } from '../common/auth.guard';
 import { audit } from '../common/audit';
 import { LeaveService } from '../leave/leave.service';
-import { cleanRules, lateBalance, loadRules } from '../attendance/rules';
+import { cleanRules, lateBalance, loadRules, overFullDay } from '../attendance/rules';
 import { Prisma } from '@prisma/client';
 import { DevicesService } from '../devices/devices.service';
 
@@ -67,7 +67,7 @@ export class EmployeesController {
     let lateMadeUp = 0, lateRemaining = 0;
     let work = 0, late = 0, ot = 0, extra = 0, visit = 0, absentLop = 0, absentLeave = 0, brk = 0, extraBreak = 0, exits = 0, exitMin = 0, wfh = 0, short = 0;
     for (const r of records) {
-      c[r.status]++; work += r.workMinutes; ot += r.overtimeMin; extra += r.extraMinutes; visit += r.visitMinutes;
+      c[r.status]++; work += r.workMinutes; ot += overFullDay(r.workMinutes, rules); extra += r.extraMinutes; visit += r.visitMinutes;
       brk += r.breakMinutes; extraBreak += r.extraBreakMinutes; exits += r.exitCount; exitMin += r.exitMinutes;
       const l = lateBalance(r, rules); late += l.late; lateMadeUp += l.madeUp; lateRemaining += l.remaining;
       if (r.wfh || r.status === 'WFH') wfh++; if (r.shortHours) short++;
@@ -89,7 +89,7 @@ export class EmployeesController {
         types: leave.types.map((t: any) => ({ id: t.id, name: t.name, yearly: t.yearly, used: month ? pick(t).used : t.used, lop: month ? pick(t).lop : t.lop,
           remaining: month ? pick(t).remaining : t.remainingYear, remainingYear: t.remainingYear })),
       },
-      records: records.map(r => ({ ...r, lateRemaining: lateBalance(r, rules).remaining })),
+      records: records.map(r => ({ ...r, overtimeMin: overFullDay(r.workMinutes, rules), lateRemaining: lateBalance(r, rules).remaining })),
     };
   }
 
