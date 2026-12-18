@@ -558,6 +558,12 @@ model ClientVisit {
   adminNote  String?
   decidedBy  String?
   decidedAt  DateTime?
+  // The visit took longer: the employee asks for a later end. Approved: toAt becomes extraTo, plannedTo keeps the first end.
+  plannedTo   DateTime?
+  extraTo     DateTime?
+  extraStatus String? // PENDING | APPROVED | REJECTED
+  extraReason String?
+  extraNote   String?
   createdAt  DateTime  @default(now())
 
   @@index([employeeId, date])

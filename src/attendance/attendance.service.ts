@@ -477,6 +477,59 @@ export class AttendanceService implements OnApplicationBootstrap {
     return rec.checkIn ? this.recompute(rec.id) : this.prisma.attendanceRecord.findUnique({ where: { id: rec.id } });
   }
 
+  /**
+   * Counts a decided visit in a finished day. When the day was closed before the approved visit ended (checked out
+   * when the approved time was over, or when they left), the day now ends with the visit, but never after the moment
+   * they came back for extra hours. An open day needs nothing: its visits are read live.
+   */
+  async applyVisit(v: { employeeId: string; date: Date; fromAt: Date; toAt: Date; status: string }) {
+    const rec = await this.prisma.attendanceRecord.findUnique({ where: { employeeId_date: { employeeId: v.employeeId, date: v.date } }, include: { events: { orderBy: { at: 'asc' } } } });
+    if (!rec?.checkIn || !rec.checkOut) return null;
+    let end = rec.checkOut;
+    const lastBreak = [...rec.events].reverse().find(x => x.type === 'BREAK_START' || x.type === 'BREAK_END');
+    // Closed while still out: the visit may start after they left the office, up to the approved hours.
+    const stillOut = lastBreak?.type === 'BREAK_START' && +v.toAt > +lastBreak.at;
+    if (v.status === 'APPROVED' && +v.toAt > +end && (+v.fromAt <= +end || stillOut)) {
+      const back = rec.events.find(x => x.type === 'EXTRA_IN' && +x.at >= +rec.checkOut!)?.at;
+      end = back && +back < +v.toAt ? back : v.toAt;
+    }
+    return this.finalize(rec.id, end);
+  }
+
+  /**
+   * Every 5 min: a client visit is over and the employee is not back in the office 15 min later = checked out at the
+   * visit's end. Coming back during the shift checks them in again (zone()). A later end they already asked for, or another
+   * visit later that day, is waited for.
+   */
+  @Cron('*/5 * * * *')
+  async endVisits(now = new Date()) {
+    const open = await this.prisma.attendanceRecord.findMany({
+      where: { checkIn: { not: null }, checkOut: null, wfh: false, date: { gte: new Date(+now - 3 * 864e5) } },
+      include: { events: { where: { type: { in: ['BREAK_START', 'BREAK_END'] } }, orderBy: { at: 'desc' }, take: 1 }, employee: { include: { office: true } } },
+    });
+    let closed = 0;
+    for (const r of open) {
+      const left = r.events[0];
+      if (left?.type !== 'BREAK_START' || left.source !== 'geofence') continue;
+      const visits = await this.prisma.clientVisit.findMany({ where: { employeeId: r.employeeId, date: r.date, status: { in: ['PENDING', 'APPROVED'] } }, orderBy: { fromAt: 'asc' } });
+      let end: Date | null = null, client = '';
+      for (const v of visits) {
+        const to = v.extraStatus === 'PENDING' && v.extraTo ? v.extraTo : v.toAt;
+        if (+to <= +left.at) continue;
+        if (!end || +to > +end) { end = to; client = v.client; }
+      }
+      if (!end || +now < +end + 15 * 60e3) continue;
+      await this.prisma.attendanceEvent.create({ data: { recordId: r.id, employeeId: r.employeeId, type: 'CHECK_OUT', at: end, verify: VerifyStatus.MANUAL, source: 'system', method: 'visit_end' } });
+      const rec = await this.finalize(r.id, end);
+      const time = new Intl.DateTimeFormat('en-IN', { timeZone: r.employee.office?.timezone || 'Asia/Kolkata', hour: '2-digit', minute: '2-digit' }).format(end);
+      await this.notify.toEmployee(r.employeeId, 'visit_end', `Checked out at ${time}`, `Your visit to ${client} ended at ${time} and you are not back in the office. Coming back checks you in again. Still at the client? Open Client visits and add extra time.`);
+      await this.notify.toAdmins('visit_end', `${r.employee.name} did not come back after a client visit`, `${r.employee.employeeCode}: the visit to ${client} ended at ${time}. Checked out at ${time}.`);
+      this.notify.emitAdmins('attendance', { employeeId: r.employeeId, type: 'CHECK_OUT', at: end, record: rec });
+      closed++;
+    }
+    return closed;
+  }
+
   /** A pending or approved client visit covering this moment. */
   private activeVisit(employeeId: string, at: Date) {
     return this.prisma.clientVisit.findFirst({ where: { employeeId, status: { in: ['PENDING', 'APPROVED'] }, fromAt: { lte: at }, toAt: { gte: at } } });
@@ -560,8 +613,9 @@ export class AttendanceService implements OnApplicationBootstrap {
         await this.notify.toEmployee(employeeId, 'auto_break_end', asOut2 ? `Checked in again at ${time}` : 'Welcome back', asOut2 ? `Welcome back. You were out ${mins} min (not counted as work).` : `Break ended at ${time} (${mins} min).`);
         emit('BREAK_END');
       }
-    } else if (insideNow && !inExtra && !afterEnd && +inp.at > +rec.checkOut && before?.zoneInside === false && before.zoneAt && +before.zoneAt >= +rec.checkOut) {
+    } else if (insideNow && !inExtra && !afterEnd && +inp.at > +rec.checkOut && ((onBreak && lastBreak!.source === 'geofence') || (before?.zoneInside === false && before.zoneAt && +before.zoneAt >= +rec.checkOut))) {
       // Checked out during the shift, seen outside since then, and back now: the day goes on. The time out is an exit.
+      // Or they were out when the day was closed (client visit over).
       // (Only after being seen outside, so checking out and staying at the desk does not check in again.)
       if (!onBreak) await this.prisma.attendanceEvent.create({ data: { recordId: rec.id, employeeId, type: 'BREAK_START', at: rec.checkOut, verify: VerifyStatus.VERIFIED, source: 'geofence', method: 'auto', offline: !!inp.offline } });
       await add('BREAK_END', 'auto');
@@ -840,7 +894,7 @@ export class AttendanceService implements OnApplicationBootstrap {
       const last = r.events[0]?.at;
       let at = last && +last > +shiftEnd ? last : shiftEnd;
       // Left the office during the shift and never came back: the time they left is the check-out time.
-      // If an approved client visit covered that time, the visit counts as work until it ends (at most the shift end).
+      // If an approved client visit covered that time, the visit counts as work until it ends (also after the shift end).
       const lastBreak = r.events.find(x => x.type === 'BREAK_START' || x.type === 'BREAK_END');
       let leftAt: Date | null = null;
       // At the shift end: an Android phone whose last report says it is in the office (GPS or office WiFi) keeps
@@ -859,8 +913,9 @@ export class AttendanceService implements OnApplicationBootstrap {
       }
       if (lastBreak?.type === 'BREAK_START' && lastBreak.source === 'geofence' && +lastBreak.at < +shiftEnd) {
         const visit = await this.prisma.clientVisit.findFirst({ where: { employeeId: r.employeeId, status: 'APPROVED', fromAt: { lte: shiftEnd }, toAt: { gt: lastBreak.at } }, orderBy: { toAt: 'desc' } });
+        if (visit && +now < +visit.toAt) continue; // still at the client
         leftAt = lastBreak.at;
-        at = visit ? new Date(Math.min(+visit.toAt, +shiftEnd)) : lastBreak.at;
+        at = visit ? visit.toAt : lastBreak.at;
       }
       await this.prisma.attendanceEvent.create({ data: { recordId: r.id, employeeId: r.employeeId, type: 'CHECK_OUT', at, verify: VerifyStatus.MANUAL, source: 'system', method: 'auto' } });
       const rec = await this.finalize(r.id, at);
