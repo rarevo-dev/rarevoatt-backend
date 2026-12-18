@@ -218,6 +218,57 @@ export class AttendanceController {
     return hoursFor(this.prisma, id, period, date);
   }
 
+  /**
+   * Attendance summary for one date and the active filters (employee, department, name/ID search).
+   * Each employee is counted once, by priority: Present (incl. late, half day, WFH, working) > On leave > Absent >
+   * Holiday / Weekly off / Not yet (today before the shift ends) / No record (before data starts). Only employees who
+   * were active and had joined by that date count.
+   */
+  @Get('summary')
+  async summary(@User() u: Principal, @Query() q: { date?: string; employeeId?: string; departmentId?: string; search?: string }) {
+    const tz = 'Asia/Kolkata', todayL = localParts(new Date(), tz);
+    const date = /^\d{4}-\d{2}-\d{2}$/.test(q.date || '') ? q.date! : todayL.date;
+    const d = dateOnly(date), dayEnd = new Date(+d + 864e5);
+    const search = (q.search || '').trim();
+    const emps = await this.prisma.employee.findMany({
+      where: {
+        ...employeeScope(u), active: true, joinedAt: { lt: dayEnd },
+        id: q.employeeId || undefined, departmentId: q.departmentId || undefined,
+        ...(search ? { OR: [{ name: { contains: search, mode: 'insensitive' } }, { employeeCode: { contains: search, mode: 'insensitive' } }] } : {}),
+      },
+      select: { id: true, shift: { select: { endTime: true, weeklyOffDays: true } } },
+    });
+    const ids = emps.map(e => e.id);
+    const [records, leaves, holiday] = await Promise.all([
+      this.prisma.attendanceRecord.findMany({ where: { date: d, employeeId: { in: ids } }, select: { employeeId: true, status: true, checkIn: true, wfh: true, leaveDeduct: true } }),
+      this.prisma.leaveRequest.findMany({ where: { employeeId: { in: ids }, status: 'APPROVED', OR: [{ dates: { has: d } }, { dates: { isEmpty: true }, fromDate: { lte: d }, toDate: { gte: d } }] }, select: { employeeId: true, kind: true } }),
+      this.prisma.holiday.findUnique({ where: { date: d } }),
+    ]);
+    const rec = new Map(records.map(r => [r.employeeId, r]));
+    const lv = new Map<string, string>(); for (const l of leaves) if (!lv.has(l.employeeId) || l.kind !== 'WFH') lv.set(l.employeeId, l.kind);
+    const c = { total: emps.length, present: 0, absent: 0, onLeave: 0, halfDay: 0, late: 0, wfh: 0, holiday: 0, weeklyOff: 0, notYet: 0, noRecord: 0, lop: 0 };
+    const hm = (t: string) => +t.slice(0, 2) * 60 + +t.slice(3);
+    for (const e of emps) {
+      const r = rec.get(e.id), leave = lv.get(e.id);
+      const presentStatus = r && (r.checkIn || ['PRESENT', 'LATE', 'HALF_DAY', 'WORKING', 'WFH'].includes(r.status));
+      if (presentStatus) {
+        c.present++;
+        if (r!.status === 'HALF_DAY') c.halfDay++;
+        if (r!.status === 'LATE') c.late++;
+        if (r!.wfh || r!.status === 'WFH') c.wfh++;
+      } else if (r?.status === 'LEAVE' || (leave && leave !== 'WFH')) c.onLeave++;
+      else if (r?.status === 'ABSENT') c.absent++;
+      else if (holiday || r?.status === 'HOLIDAY') c.holiday++;
+      else if ((e.shift?.weeklyOffDays ?? [0]).includes(new Date(date + 'T00:00:00Z').getUTCDay())) c.weeklyOff++;
+      else if (date > todayL.date || (date === todayL.date && todayL.minutes < hm(e.shift?.endTime || '18:30') + 60)) c.notYet++;
+      else if (leave === 'WFH') c.wfh++;
+      else if (date < '2026-12-16') c.noRecord++; // attendance starts on 16 Dec 2026
+      else c.absent++;
+      if (r?.status === 'ABSENT' && r.leaveDeduct === 'LOP') c.lop++;
+    }
+    return { date, ...c };
+  }
+
   @Get('calendar/:employeeId')
   async calendar(@User() u: Principal, @Param('employeeId') id: string, @Query('month') month: string) {
     if (!(await this.prisma.employee.findFirst({ where: { id, ...employeeScope(u) } }))) throw new NotFoundException();
