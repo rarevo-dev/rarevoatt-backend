@@ -7,7 +7,7 @@ import { AttendanceService } from '../src/attendance/attendance.service';
 const DAY = new Date(Date.now() + 330 * 6e4 - 864e5).toISOString().slice(0, 10);
 const t = (hm: string) => new Date(`${DAY}T${hm}:00+05:30`);
 const IN = { latitude: 17.4, longitude: 78.4 }, OUT = { latitude: 17.41, longitude: 78.4 }; // ~1.1 km away
-const shift = { startTime: '10:00', endTime: '18:00', graceMinutes: 10, breakMinutes: 60, breakPaid: true, maxExitMinutes: 30, maxExitsPerDay: null, exitDelayMinutes: 15, minWorkMinutes: 480, halfDayMinutes: 240, overtimeAfterMin: 540, weeklyOffDays: [0] };
+const shift = { startTime: '10:00', endTime: '18:00', graceMinutes: 10, breakMinutes: 60, breakPaid: true, maxExitMinutes: 30, maxExitsPerDay: null, exitDelayMinutes: 15, minWorkMinutes: 480, halfDayMinutes: 240, overtimeAfterMin: 540, weeklyOffDays: [] };
 
 /** The real service with one verified check-in at 10:00 and a small in-memory database. */
 function setup(rec: any = {}) {
@@ -19,13 +19,13 @@ function setup(rec: any = {}) {
   const prisma: any = {
     employee: { findUnique: async () => ({ id: 'e1', name: 'A', employeeCode: 'E1', officeId: 'o1', office, shift, attendanceRules: null }) },
     setting: { findMany: async () => [], findUnique: async () => null },
-    attendanceAdjustment: none, clientVisit: none, officeWifi: none, leaveRequest: none,
+    attendanceAdjustment: none, clientVisit: none, officeWifi: none, leaveRequest: none, holiday: { findUnique: async () => null },
     presence: { findUnique: async () => ({ ...pres }), updateMany: async ({ data }: any) => Object.assign(pres, data), upsert: async () => pres },
     attendanceEvent: { findUnique: async () => null, findFirst: async ({ where }: any) => [...sort()].reverse().find((e: any) => where.type?.in?.includes(e.type)) ?? null, findMany: async () => sort(), create: async ({ data }: any) => (r.events.push({ id: 'x' + r.events.length, ...data }), data) },
     attendanceRecord: { findUnique: async () => (sort(), { ...r, events: [...r.events] }), findUniqueOrThrow: async () => (sort(), r), update: async ({ data }: any) => Object.assign(r, data) },
   };
   const svc = new AttendanceService(prisma, { emitAdmins() {}, toEmployee: async () => {}, toAdmins: async () => {} } as any, { setting: async (_: string, d: any) => d } as any);
-  const go = async (hm: string, p: typeof IN) => (await svc.zone('e1', { at: t(hm), ...p, offline: true } as any)).action;
+  const go = async (hm: string, p: typeof IN) => { const real = Date.now; Date.now = () => +t(hm) + 1000; try { return (await svc.zone('e1', { at: t(hm), ...p, offline: true } as any)).action; } finally { Date.now = real; } };
   const checkOut = async (hm: string) => { r.events.push({ type: 'CHECK_OUT', at: t(hm), source: 'app' }); await svc.finalize('r1', t(hm)); };
   return { r, go, checkOut };
 }

@@ -73,36 +73,61 @@ export class AttendanceService implements OnApplicationBootstrap {
     const r = await this.prisma.attendanceRecord.findUnique({ where: { employeeId_date: { employeeId, date } } });
     if (!r) return;
     const e = await this.employee(employeeId), leaveHalf = await this.halfLeave(employeeId, date);
-    const data: any = { leaveHalf };
+    const data: any = { leaveHalf, needMinutes: null };
     if (r.checkIn) {
       const { start } = workingSpan(shiftTimes(e.shift), leaveHalf), at = workDay(r.checkIn, e.office?.timezone || 'Asia/Kolkata', e.shift).minutes;
-      data.lateMinutes = at > start + (e.shift?.graceMinutes ?? 10) ? at - start : 0;
+      data.lateMinutes = data.arrivalLateMin = at > start + (e.shift?.graceMinutes ?? 10) ? at - start : 0;
     }
     await this.prisma.attendanceRecord.update({ where: { id: r.id }, data });
     if (r.checkIn && r.checkOut) await this.recompute(r.id);
   }
 
   /** One day in parts (worked, client visit, additional, leave, missing), for records and calendars. */
-  partsOf(rec: { date: Date; checkIn: Date | null; checkOut: Date | null; workMinutes: number; leaveHalf?: string | null; events: any[] }, visits: { fromAt: Date; toAt: Date }[], shift: any, tz: string, minWorkMinutes: number, now = new Date()) {
+  partsOf(rec: { date: Date; checkIn: Date | null; checkOut: Date | null; workMinutes: number; status?: string; leaveHalf?: string | null; needMinutes?: number | null; events: any[] }, visits: { fromAt: Date; toAt: Date }[], shift: any, tz: string, minWorkMinutes: number, now = new Date()) {
     if (!rec.checkIn) return [];
+    // Weekly off / holiday: no shift to fill, so nothing can be missing.
+    if (rec.needMinutes === 0) return dayParts(sessionsOf(rec, rec.events, null, shift?.exitDelayMinutes ?? 15, now, visits), { start: rec.checkIn, end: rec.checkIn }, { short: false, graceMinutes: 10 });
     const day = rec.date.toISOString().slice(0, 10), t = shiftTimes(shift), at = (m: number) => zonedTime(day, m, tz), span = workingSpan(t, rec.leaveHalf);
     const ss = sessionsOf(rec, rec.events, at(t.end), shift?.exitDelayMinutes ?? 15, now, visits), mid = at(Math.round((t.start + t.end) / 2));
     return dayParts(ss, { start: at(span.start), end: at(span.end) }, {
       leave: rec.leaveHalf === 'FIRST' ? { from: at(t.start), to: mid } : rec.leaveHalf === 'SECOND' ? { from: mid, to: at(t.end) } : null,
-      short: !!rec.checkOut && rec.workMinutes < forDay({ minWorkMinutes }, rec.leaveHalf).minWorkMinutes, graceMinutes: Math.max(shift?.graceMinutes ?? 10, 10), until: now,
+      short: !!rec.checkOut && ['LATE', 'HALF_DAY'].includes(rec.status || '') && rec.workMinutes < forDay({ minWorkMinutes }, rec).minWorkMinutes, graceMinutes: Math.max(shift?.graceMinutes ?? 10, 10), until: now,
     });
   }
 
+  /** Minutes a day needs: 0 on a weekly off or holiday, half with half-day leave, else the shift's full day. */
+  async needOn(employeeId: string, date: Date, full: number) {
+    const e = await this.prisma.employee.findUnique({ where: { id: employeeId }, include: { shift: true } });
+    if ((e?.shift?.weeklyOffDays ?? [0]).includes(date.getUTCDay()) || (await this.prisma.holiday.findUnique({ where: { date } }))) return 0;
+    return (await this.halfLeave(employeeId, date)) ? Math.round(full / 2) : full;
+  }
+
+  /**
+   * When the server starts: finished days without their needed hours get them (with today's shift, as they were shown
+   * until now). Days worked on a weekly off or holiday are counted again, because nothing was missing on them.
+   */
+  async snapshotDays() {
+    const rows = await this.prisma.attendanceRecord.findMany({ where: { checkIn: { not: null }, checkOut: { not: null }, needMinutes: null }, include: { employee: { include: { shift: true, office: true } } } });
+    for (const r of rows) {
+      const { rules } = await loadRules(this.prisma, r.employeeId), needMinutes = await this.needOn(r.employeeId, r.date, rules.minWorkMinutes);
+      const at = workDay(r.checkIn!, r.employee.office?.timezone || 'Asia/Kolkata', r.employee.shift).minutes, { start } = workingSpan(shiftTimes(r.employee.shift), r.leaveHalf);
+      await this.prisma.attendanceRecord.update({ where: { id: r.id }, data: { needMinutes, arrivalLateMin: needMinutes && at > start + (r.employee.shift?.graceMinutes ?? 10) ? at - start : 0 } });
+      if (needMinutes === 0) await this.recompute(r.id);
+    }
+    return rows.length;
+  }
+
   /** Live numbers for an open (or closed) day: worked, break used / allowed, extra break, exits with times. */
-  async dayNumbers(rec: { id: string; employeeId: string; date: Date; checkIn: Date | null; checkOut: Date | null; lateMinutes?: number; events?: { type: string; at: Date; source: string | null; method: string | null }[] }, now = new Date()) {
+  async dayNumbers(rec: { id: string; employeeId: string; date: Date; checkIn: Date | null; checkOut: Date | null; lateMinutes?: number; needMinutes?: number | null; events?: { type: string; at: Date; source: string | null; method: string | null }[] }, now = new Date()) {
     const manual = await this.prisma.attendanceAdjustment.findMany({ where: { recordId: rec.id }, select: { fromAt: true, toAt: true } });
     if (!rec.checkIn && !manual.length) return null;
-    const [{ rules }, half, events, visits] = await Promise.all([
-      loadRules(this.prisma, rec.employeeId), this.halfLeave(rec.employeeId, rec.date),
+    const { rules } = await loadRules(this.prisma, rec.employeeId);
+    const [need, events, visits] = await Promise.all([
+      rec.needMinutes ?? this.needOn(rec.employeeId, rec.date, rules.minWorkMinutes),
       rec.events ? Promise.resolve(rec.events) : this.prisma.attendanceEvent.findMany({ where: { recordId: rec.id }, select: { type: true, at: true, source: true, method: true } }),
       this.prisma.clientVisit.findMany({ where: { employeeId: rec.employeeId, date: rec.date, status: 'APPROVED' } }),
     ]);
-    return computeDay(events, rec.checkIn, rec.checkIn ? rec.checkOut || now : null, visits, { ...forDay(rules, half), coverLate: rules.lateCoverEvening }, manual, now);
+    return computeDay(events, rec.checkIn, rec.checkIn ? rec.checkOut || now : null, visits, { ...forDay(rules, { needMinutes: need }), coverLate: rules.lateCoverEvening }, manual, now);
   }
 
   /**
@@ -115,10 +140,12 @@ export class AttendanceService implements OnApplicationBootstrap {
     const data: any = { leaveHalf: await this.halfLeave(r.employeeId, r.date) };
     if (d) Object.assign(data, { workMinutes: d.workMinutes, breakMinutes: d.breakMinutes, visitMinutes: d.visitMinutes, extraMinutes: d.extraMinutes, overtimeMin: d.overtimeMin, extraBreakMinutes: d.extraBreakMinutes, exitCount: d.exitCount, exitMinutes: d.exitMinutes, shortHours: d.shortHours });
     const open = !!r.checkIn && !r.checkOut;
+    if (d && !open) data.needMinutes = d.targetMinutes; // kept with the day: a later shift change does not alter it
+    if (d?.targetMinutes === 0) { data.lateMinutes = 0; data.arrivalLateMin = 0; }
     if (r.statusOverride) data.status = r.statusOverride;
     else if (d && !open) {
       // Setting "late can be covered" (on by default): came late but stayed on until a full day was worked = Present, not Late.
-      let late = r.lateMinutes > 0;
+      let late = r.lateMinutes > 0 && d.targetMinutes > 0;
       if (late && !d.halfDay) {
         const { rules } = await loadRules(this.prisma, r.employeeId);
         if (rules.lateCoverEvening && d.workMinutes >= d.targetMinutes) late = false;
@@ -138,7 +165,7 @@ export class AttendanceService implements OnApplicationBootstrap {
    * Null = the rule does not apply: day not over or before it started (setting shortDayLateFrom), no check-in, making up
    * late time switched off, or the day was a weekly off, holiday or approved leave.
    */
-  private async missingTime(r: { id: string; employeeId: string; date: Date; checkIn: Date | null; lateMinutes: number; events: { type: string }[] }, workMinutes: number, now = new Date()): Promise<number | null> {
+  private async missingTime(r: { id: string; employeeId: string; date: Date; checkIn: Date | null; lateMinutes: number; needMinutes?: number | null; events: { type: string }[] }, workMinutes: number, now = new Date()): Promise<number | null> {
     const day = r.date.toISOString().slice(0, 10);
     if (!r.checkIn || day < String(await this.leave.setting<any>('shortDayLateFrom', '2026-12-18'))) return null;
     if (r.events.filter(x => x.type.startsWith('EXTRA')).pop()?.type === 'EXTRA_IN') return null; // additional hours not closed yet
@@ -148,7 +175,7 @@ export class AttendanceService implements OnApplicationBootstrap {
     if (!rules.lateCoverEvening || (e?.shift?.weeklyOffDays ?? [0]).includes(r.date.getUTCDay())) return null;
     if (await this.prisma.holiday.findUnique({ where: { date: r.date } })) return null;
     if (await this.prisma.leaveRequest.findFirst({ where: { employeeId: r.employeeId, status: 'APPROVED', kind: { not: 'WFH' }, half: null, OR: [{ dates: { has: r.date } }, { dates: { isEmpty: true }, fromDate: { lte: r.date }, toDate: { gte: r.date } }] } })) return null;
-    const missing = Math.max(0, forDay(rules, await this.halfLeave(r.employeeId, r.date)).minWorkMinutes - workMinutes);
+    const missing = Math.max(0, (r.needMinutes ?? (await this.needOn(r.employeeId, r.date, rules.minWorkMinutes))) - workMinutes);
     return r.lateMinutes > 0 || missing > (e?.shift?.graceMinutes ?? 10) ? missing : 0;
   }
 
@@ -262,14 +289,15 @@ export class AttendanceService implements OnApplicationBootstrap {
       const leaveHalf = await this.halfLeave(employeeId, date);
       const { start } = workingSpan(shiftTimes(shift), leaveHalf);
       const lateBy = local.minutes - (start + (shift?.graceMinutes ?? 10));
-      const lateMinutes = lateBy > 0 ? local.minutes - start : 0;
+      const lateMinutes = lateBy > 0 && (await this.needOn(employeeId, date, 2)) > 0 ? local.minutes - start : 0; // not on a weekly off or holiday
       record = await this.prisma.attendanceRecord.upsert({
         where: { employeeId_date: { employeeId, date } },
-        create: { employeeId, officeId: e.officeId, date, checkIn: now, status: AttendanceStatus.WORKING, lateMinutes, leaveHalf, verifyStatus: verify, wfh },
-        update: { checkIn: now, status: AttendanceStatus.WORKING, lateMinutes, leaveHalf, verifyStatus: verify, officeId: e.officeId, wfh },
+        create: { employeeId, officeId: e.officeId, date, checkIn: now, status: AttendanceStatus.WORKING, lateMinutes, arrivalLateMin: lateMinutes, leaveHalf, verifyStatus: verify, wfh },
+        update: { checkIn: now, status: AttendanceStatus.WORKING, lateMinutes, arrivalLateMin: lateMinutes, leaveHalf, verifyStatus: verify, officeId: e.officeId, wfh },
       });
     } else {
       if (!record?.checkIn) throw new ConflictException('You have not checked in today');
+      if (inp.type === 'CHECK_OUT' && +now <= +record.checkIn) throw new BadRequestException('The check-out must be after the check-in');
       if (inp.type === 'CHECK_OUT' && record.checkOut) throw new ConflictException('Already checked out today');
       if (inp.type === 'EXTRA_IN' || inp.type === 'EXTRA_OUT') {
         const lastX = await this.prisma.attendanceEvent.findFirst({ where: { recordId: record.id, type: { in: ['EXTRA_IN', 'EXTRA_OUT'] } }, orderBy: { at: 'desc' } });
@@ -406,18 +434,18 @@ export class AttendanceService implements OnApplicationBootstrap {
       const ru = rules.get(r.employeeId)!;
       if (!ru.lateCoverEvening) continue;
       const base = { id: r.id, date: r.date, name: r.employee.name, employeeCode: r.employee.employeeCode, checkIn: r.checkIn, checkOut: r.checkOut, lateMinutes: r.lateMinutes };
-      if (r.workMinutes < forDay(ru, r.leaveHalf).minWorkMinutes) {
+      if (r.workMinutes < forDay(ru, r).minWorkMinutes) {
         const d = r.events.length ? await this.dayNumbers({ id: r.id, employeeId: r.employeeId, date: r.date, checkIn: r.checkIn, checkOut: r.checkOut, lateMinutes: r.lateMinutes }) : null;
         if (d?.lateCovered) out.push({ ...base, extraMinutes: d.extraMinutes, workMinutes: d.workMinutes, overtimeMin: d.overtimeMin, recount: true });
         continue;
       }
-      out.push({ ...base, extraMinutes: r.extraMinutes, workMinutes: r.workMinutes, overtimeMin: overFullDay(r.workMinutes, forDay(ru, r.leaveHalf)), recount: false });
+      out.push({ ...base, extraMinutes: r.extraMinutes, workMinutes: r.workMinutes, overtimeMin: overFullDay(r.workMinutes, forDay(ru, r)), recount: false });
     }
     return out;
   }
 
   /** When the server starts and every night: late days with a full day worked become Present, old ones too. */
-  async onApplicationBootstrap() { await this.settleLateDays().catch(err => console.error('settleLateDays failed', err)); }
+  async onApplicationBootstrap() { await this.snapshotDays().catch(err => console.error('snapshotDays failed', err)); await this.settleLateDays().catch(err => console.error('settleLateDays failed', err)); }
 
   @Cron('30 3 * * *')
   async settleLateDays() {
@@ -940,8 +968,8 @@ export class AttendanceService implements OnApplicationBootstrap {
       const lateMinutes = local.minutes - (start + (sh?.graceMinutes ?? 10)) > 0 ? local.minutes - start : 0;
       const record = await this.prisma.attendanceRecord.upsert({
         where: { employeeId_date: { employeeId: e.id, date } },
-        create: { employeeId: e.id, officeId: e.officeId, date, checkIn: at, status: AttendanceStatus.WORKING, lateMinutes, leaveHalf, verifyStatus: VerifyStatus.UNVERIFIED },
-        update: { checkIn: at, status: AttendanceStatus.WORKING, lateMinutes, leaveHalf, verifyStatus: VerifyStatus.UNVERIFIED, officeId: e.officeId },
+        create: { employeeId: e.id, officeId: e.officeId, date, checkIn: at, status: AttendanceStatus.WORKING, lateMinutes, arrivalLateMin: lateMinutes, leaveHalf, verifyStatus: VerifyStatus.UNVERIFIED },
+        update: { checkIn: at, status: AttendanceStatus.WORKING, lateMinutes, arrivalLateMin: lateMinutes, leaveHalf, verifyStatus: VerifyStatus.UNVERIFIED, officeId: e.officeId },
       });
       await this.prisma.attendanceEvent.create({ data: { recordId: record.id, employeeId: e.id, type: 'CHECK_IN', at, arrivedAt: at, latitude: p.latitude, longitude: p.longitude, distanceM: p.distanceM, verify: VerifyStatus.UNVERIFIED, source: 'system', method: 'auto' } });
       await this.prisma.presence.update({ where: { id: p.id }, data: { stage: 'CHECKED_IN', method: null, stageAt: now } });

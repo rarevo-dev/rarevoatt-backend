@@ -34,7 +34,7 @@ function setup(visits: [string, string, string][]) {
   };
   const notify: any = { emitAdmins() {}, toEmployee: async (_: string, type: string) => { sent.push(type); }, toAdmins: async (type: string) => { sent.push('admin:' + type); } };
   const svc = new AttendanceService(prisma, notify, { setting: async (_: string, d: any) => d } as any);
-  const go = async (hm: string, p: typeof IN) => (await svc.zone('e1', { at: t(hm), ...p, offline: true } as any)).action;
+  const go = async (hm: string, p: typeof IN) => { const real = Date.now; Date.now = () => +t(hm) + 1000; try { return (await svc.zone('e1', { at: t(hm), ...p, offline: true } as any)).action; } finally { Date.now = real; } }; // the same at any hour of the day
   return { r, vs, svc, go, sent, api: new VisitsController(prisma, notify, svc) };
 }
 

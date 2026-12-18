@@ -51,7 +51,7 @@ function setup(o: { rec?: any; shift?: any; detection?: any; visits?: [string, s
     },
   };
   const notify: any = { emitAdmins() {}, toEmployee: async (_: string, type: string) => { S.sent.push(type); S.notes.push({ type, createdAt: S.now || new Date() }); }, toAdmins: async () => {} };
-  const svc = new AttendanceService(prisma, notify, { setting: async (k: string, d: any) => o.settings?.[k] ?? d } as any);
+  const svc = new AttendanceService(prisma, notify, { setting: async (k: string, d: any) => o.settings?.[k] ?? (k === 'shortDayLateFrom' ? '2026-12-01' : d) } as any);
   const go = async (when: string | Date, p: any, x: any = {}) => {
     const T = typeof when === 'string' ? t(when) : when, real = Date.now; Date.now = () => +T + 1000; // the report arrives now
     try { return (await svc.zone('e1', { at: T, ...p, accuracyM: 12, ...x } as any)).action; } finally { Date.now = real; }

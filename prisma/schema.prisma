@@ -273,6 +273,8 @@ model AttendanceRecord {
   shortHours         Boolean                @default(false) // worked less than the full-day minutes (but not a half day)
   wfh                Boolean                @default(false) // worked from home (approved request), checked in from home
   leaveHalf          String? // approved half-day leave: FIRST | SECOND. Half the hours are needed that day
+  needMinutes        Int? // hours needed that day, kept when it is finished (0 = weekly off / holiday)
+  arrivalLateMin     Int? // minutes late at arrival (lateMinutes becomes the missing time after midnight)
   longExitAlertAt    DateTime? // last "out too long" alert for this day
   statusOverride     AttendanceStatus? // status set by an admin; wins over the calculated one
   adjustNote         String? // admin's note for the change

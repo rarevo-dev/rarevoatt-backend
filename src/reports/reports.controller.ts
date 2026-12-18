@@ -1,7 +1,9 @@
 import { lateSettled } from '../common/late.interceptor';
-import { companyRules, forDay, overtimeOf, resolveRules } from '../attendance/rules';
-import { BadRequestException, Controller, Get, Query, Res } from '@nestjs/common';
+import { companyRules, overtimeOf, resolveRules } from '../attendance/rules';
+import { BadRequestException, Controller, Get, NotFoundException, Param, Query, Res } from '@nestjs/common';
 import { AttendanceService } from '../attendance/attendance.service';
+import { MonthService } from '../attendance/month.service';
+import { ledgerDay } from '../attendance/ledger';
 import { Response } from 'express';
 import * as ExcelJS from 'exceljs';
 import PDFDocument = require('pdfkit');
@@ -15,7 +17,7 @@ const fmtH = (m: number) => `${Math.floor(m / 60)}h ${m % 60}m`;
 
 @Kind('admin') @Controller('reports')
 export class ReportsController {
-  constructor(private prisma: PrismaService, private att: AttendanceService) {}
+  constructor(private prisma: PrismaService, private att: AttendanceService, private months: MonthService) {}
 
   @Get('overview')
   async overview(@User() u: Principal) {
@@ -61,12 +63,13 @@ export class ReportsController {
       this.prisma.clientVisit.findMany({ where: { date: { gte: from, lte: to }, status: 'APPROVED', employee: who } }),
       companyRules(this.prisma),
     ]);
+    const today = localParts(new Date(), 'Asia/Kolkata').date, lopFromShortage = (await this.prisma.setting.findUnique({ where: { key: 'lopFromShortage' } }))?.value !== false;
     const rows: any[] = [];
     const employees = emps.filter(e => e.active || e.records.length).map(e => {
       const { rules } = resolveRules(e.shift, company, e.attendanceRules), mine = visits.filter(v => v.employeeId === e.id);
       const t = { id: e.id, name: e.name, employeeCode: e.employeeCode, records: e.records.length, worked: 0, late: 0, halfDay: 0, absent: 0, leave: 0, visits: mine.length, visitMinutes: 0, workMinutes: 0, lopMinutes: 0, extraMinutes: 0 };
       for (const r of e.records) {
-        const need = forDay(rules, r.leaveHalf).minWorkMinutes, missing = r.checkIn && r.checkOut ? Math.max(0, need - r.workMinutes) : 0, extra = overtimeOf(r, rules);
+        const x = ledgerDay({ date: r.date.toISOString().slice(0, 10), today, startedOn: '', kind: 'WORKDAY', leaveHalf: r.leaveHalf, rec: r, rules, lopFromShortage }), missing = r.checkIn ? x.lop : 0, extra = { counted: x.extra, status: x.approval };
         if (r.checkIn) t.worked++;
         if (r.status === 'LATE') t.late++; if (r.status === 'HALF_DAY') t.halfDay++;
         if (r.status === 'ABSENT') t.absent += r.leaveHalf ? 0.5 : 1;
@@ -79,6 +82,66 @@ export class ReportsController {
     });
     rows.sort((a, b) => +b.date - +a.date || a.name.localeCompare(b.name));
     return { period: p, employees, rows };
+  }
+
+  private static month(v: any): string {
+    if (!/^20\d{2}-(0[1-9]|1[0-2])$/.test(v || '')) throw new BadRequestException('Choose the month');
+    return v;
+  }
+  private static who(u: Principal, q: any) {
+    return { AND: [employeeScope(u), { officeId: q.officeId || undefined, departmentId: q.departmentId || undefined, shiftId: q.shiftId || undefined, id: q.employeeId || undefined }] };
+  }
+
+  /** Monthly report: one line per employee. The numbers are the sums of the days in month/:employeeId. */
+  @Get('month')
+  async month(@User() u: Principal, @Query() q: any) {
+    return (await this.months.report(ReportsController.who(u, q), ReportsController.month(q.month))).map(({ days, ...e }) => e);
+  }
+
+  @Get('month/export')
+  async monthExport(@User() u: Principal, @Query() q: any, @Res() res: Response) {
+    const month = ReportsController.month(q.month), list = await this.months.report(ReportsController.who(u, q), month);
+    const h = (n: number) => (n ? `${n < 0 ? '-' : ''}${fmtH(Math.abs(n))}` : '0h');
+    const head = ['Employee', 'Employee ID', 'Present', 'Half days', 'Absent', 'Late days', 'Scheduled', 'Worked', 'Remaining', 'Extra', 'Extra waiting', 'Final balance', 'Loss of pay', 'Leave taken', 'Leave left (month)', 'Leave left (year)', 'Days to settle'];
+    const data = list.map(e => { const t = e.totals; return [e.name, e.employeeCode, t.present, t.halfDays, t.absent, t.lateDays, h(t.scheduled), h(t.worked), h(t.remaining), h(t.extra), h(t.extraPending), h(t.balance), h(t.lop), e.leave.taken, e.leave.leftMonth, e.leave.leftYear, t.incomplete]; });
+    const S = (k: keyof (typeof list)[number]['totals']) => list.reduce((t, e) => t + e.totals[k], 0), L = (k: 'taken' | 'leftMonth' | 'leftYear') => Math.round(list.reduce((t, e) => t + e.leave[k], 0) * 100) / 100;
+    if (list.length) data.push([`Total (${list.length})`, '', S('present'), S('halfDays'), S('absent'), S('lateDays'), h(S('scheduled')), h(S('worked')), h(S('remaining')), h(S('extra')), h(S('extraPending')), h(S('balance')), h(S('lop')), L('taken'), L('leftMonth'), L('leftYear'), S('incomplete')]);
+    // Same colours as on the screen: loss of pay and minus red, extra and plus green, zero neutral.
+    const color = (c: number, v: any) => (v === '0h' ? null : c === 12 || (c === 11 && String(v).startsWith('-')) ? 'DC5555' : c === 9 || c === 11 ? '16845B' : null);
+    const name = `monthly-report-${month}`;
+    if (q.format === 'pdf') {
+      res.setHeader('Content-Type', 'application/pdf'); res.setHeader('Content-Disposition', `attachment; filename="${name}.pdf"`);
+      const doc = new PDFDocument({ size: 'A4', layout: 'landscape', margin: 24 }); doc.pipe(res);
+      doc.fontSize(15).fillColor('#16845B').text(`RarevoAtt monthly report ${month}`).moveDown(0.5).fontSize(7);
+      const w = [92, 46, 38, 38, 38, 38, 50, 50, 50, 46, 46, 50, 50, 40, 42, 42, 38];
+      const line = (cols: any[], bold = false) => {
+        let x = 24; const y = doc.y;
+        cols.forEach((c, i) => { const col = bold ? null : color(i, c); doc.font(bold || col ? 'Helvetica-Bold' : 'Helvetica').fillColor(col ? `#${col}` : '#202923').text(String(c), x, y, { width: w[i] - 4, height: 18 }); x += w[i]; });
+        doc.y = y + (bold ? 20 : 13); if (doc.y > 550) doc.addPage();
+      };
+      line(head, true); data.forEach(r => line(r)); doc.end();
+      return;
+    }
+    const wb = new ExcelJS.Workbook(), ws = wb.addWorksheet('Monthly report'), ds = wb.addWorksheet('Day by day');
+    ws.addRow(head).font = { bold: true };
+    for (const r of data) ws.addRow(r).eachCell((cell, c) => { const col = color(c - 1, cell.value); if (col) cell.font = { bold: true, color: { argb: `FF${col}` } }; });
+    if (list.length) ws.lastRow!.eachCell(cell => { cell.font = { ...cell.font, bold: true }; cell.border = { top: { style: 'medium' } }; });
+    ds.addRow(['Date', 'Employee', 'Employee ID', 'Status', 'Check-in', 'Check-out', 'Late', 'Required', 'Worked', 'Remaining', 'Extra', 'Balance', 'Loss of pay', 'Settled']).font = { bold: true };
+    for (const e of list) for (const d of e.days) if (d.status || d.state !== 'NONE') ds.addRow([d.date, e.name, e.employeeCode, d.status, fmtT(d.checkIn), fmtT(d.checkOut), h(d.late), h(d.scheduled), h(d.worked), h(d.remaining), h(d.extra), h(d.balance), h(d.lop), d.state === 'DONE' ? 'Yes' : 'No']);
+    for (const s of [ws, ds]) { s.columns.forEach(c => (c.width = 15)); s.views = [{ state: 'frozen', ySplit: 1 }]; }
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'); res.setHeader('Content-Disposition', `attachment; filename="${name}.xlsx"`);
+    await wb.xlsx.write(res); res.end();
+  }
+
+  /** One employee's month, day by day, with the history of corrections. */
+  @Get('month/:employeeId')
+  async monthDays(@User() u: Principal, @Param('employeeId') id: string, @Query('month') m: string) {
+    const month = ReportsController.month(m), [e] = await this.months.report({ AND: [employeeScope(u), { id }] }, month);
+    if (!e) throw new NotFoundException();
+    const logs = await this.prisma.auditLog.findMany({ where: { target: id, action: { startsWith: 'attendance.' }, createdAt: { gte: dateOnly(`${month}-01`) } }, include: { admin: { select: { name: true } } }, orderBy: { createdAt: 'desc' } });
+    const history = (date: string) => logs.filter(l => { const x = l.meta as any; return x?.date === date || (Array.isArray(x?.dates) && x.dates.includes(date)); })
+      .map(l => { const x = l.meta as any; return { at: l.createdAt, by: l.admin?.name || 'System', action: l.action.slice('attendance.'.length), reason: x?.note ?? null, before: x?.before?.[date] ?? null, after: x?.after?.[date] ?? null }; });
+    return { ...e, month, days: e.days.map(d => ({ ...d, history: history(d.date) })) };
   }
 
   @Get('export')

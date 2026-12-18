@@ -16,6 +16,7 @@ import { zoneForApp } from '../common/zone';
 import { Request } from 'express';
 import { Req } from '@nestjs/common';
 import { clientIp } from '../common/wifi';
+import { MonthService } from './month.service';
 
 export function rangeFor(q: { range?: string; from?: string; to?: string; period?: string }, tz = 'Asia/Kolkata') {
   // period: one month ("YYYY-MM") or year ("YYYY")
@@ -34,7 +35,7 @@ export function rangeFor(q: { range?: string; from?: string; to?: string; period
 /** Employee mobile endpoints */
 @Kind('employee') @Controller('me/attendance')
 export class MyAttendanceController {
-  constructor(private svc: AttendanceService, private prisma: PrismaService, private webauthn: WebAuthnService) {}
+  constructor(private svc: AttendanceService, private prisma: PrismaService, private webauthn: WebAuthnService, private months: MonthService) {}
 
   private async checkPasskey(u: Principal, photo: any, b: any) {
     // Web app: "fingerprint / Face ID" must carry the passkey signature, checked here (the native app's OS check is trusted).
@@ -127,6 +128,13 @@ export class MyAttendanceController {
     return calendarFor(this.prisma, u.id, month, this.svc);
   }
 
+  /** The employee's own month: totals and every day, the same numbers the admin sees. */
+  @Get('month')
+  async month(@User() u: Principal, @Query('month') month: string) {
+    if (!/^20\d{2}-(0[1-9]|1[0-2])$/.test(month || '')) throw new BadRequestException('Choose the month');
+    return (await this.months.report({ id: u.id }, month))[0] ?? null;
+  }
+
   @Get('hours')
   hours(@User() u: Principal, @Query('period') period: string, @Query('date') date?: string) { return hoursFor(this.prisma, u.id, period, date); }
 
@@ -164,7 +172,7 @@ export async function hoursFor(prisma: PrismaService, employeeId: string, period
   else if (p === 'week') { from = new Date(+ref - ((ref.getUTCDay() + 6) % 7) * 864e5); to = new Date(+from + 6 * 864e5); }
   else if (p === 'month') { from = new Date(Date.UTC(ref.getUTCFullYear(), ref.getUTCMonth(), 1)); to = new Date(Date.UTC(ref.getUTCFullYear(), ref.getUTCMonth() + 1, 0)); }
   else { from = new Date(Date.UTC(ref.getUTCFullYear(), 0, 1)); to = new Date(Date.UTC(ref.getUTCFullYear(), 11, 31)); }
-  const recs = await prisma.attendanceRecord.findMany({ where: { employeeId, date: { gte: from, lte: to } }, orderBy: { date: 'asc' }, select: { date: true, checkIn: true, checkOut: true, workMinutes: true, breakMinutes: true, lateMinutes: true, status: true, leaveHalf: true, overtimeStatus: true, overtimeDecidedMin: true } });
+  const recs = await prisma.attendanceRecord.findMany({ where: { employeeId, date: { gte: from, lte: to } }, orderBy: { date: 'asc' }, select: { date: true, checkIn: true, checkOut: true, workMinutes: true, breakMinutes: true, lateMinutes: true, status: true, leaveHalf: true, needMinutes: true, overtimeStatus: true, overtimeDecidedMin: true } });
   const { rules } = await loadRules(prisma, employeeId);
   const now = Date.now();
   const office = (r: any) => (r.checkIn ? Math.max(0, Math.round(((r.checkOut ? +r.checkOut : now) - +r.checkIn) / 6e4)) : 0);
@@ -194,7 +202,7 @@ export async function lateMonthFor(prisma: PrismaService, where: any, month: str
     prisma.employee.findMany({
       where: { active: true, ...where }, orderBy: { name: 'asc' },
       select: { id: true, name: true, employeeCode: true, attendanceRules: true, shift: true,
-        records: { where: { date: { gte: from, lte: to }, lateMinutes: { gt: 0 } }, orderBy: { date: 'asc' }, select: { date: true, status: true, checkIn: true, checkOut: true, workMinutes: true, lateMinutes: true, leaveHalf: true } } },
+        records: { where: { date: { gte: from, lte: to }, lateMinutes: { gt: 0 } }, orderBy: { date: 'asc' }, select: { date: true, status: true, checkIn: true, checkOut: true, workMinutes: true, lateMinutes: true, leaveHalf: true, needMinutes: true } } },
     }),
     companyRules(prisma),
   ]);
@@ -245,8 +253,8 @@ export class AttendanceController {
     const [emps, holidays] = await Promise.all([
       this.prisma.employee.findMany({
         where: { active: true, ...employeeScope(u), departmentId: departmentId || undefined },
-        select: { id: true, name: true, employeeCode: true, photoUrl: true, department: { select: { name: true } }, shift: true, attendanceRules: true,
-          records: { where: { date: { gte: from, lte: to } }, select: { date: true, status: true, checkIn: true, checkOut: true, workMinutes: true, lateMinutes: true, wfh: true, leaveDeduct: true, extraMinutes: true, leaveHalf: true, overtimeStatus: true, overtimeDecidedMin: true } } },
+        select: { id: true, name: true, employeeCode: true, photoUrl: true, joinedAt: true, department: { select: { name: true } }, shift: true, attendanceRules: true,
+          records: { where: { date: { gte: from, lte: to } }, select: { date: true, status: true, checkIn: true, checkOut: true, workMinutes: true, lateMinutes: true, wfh: true, leaveDeduct: true, extraMinutes: true, leaveHalf: true, needMinutes: true, overtimeStatus: true, overtimeDecidedMin: true } } },
         orderBy: { name: 'asc' },
       }),
       this.prisma.holiday.findMany({ where: { date: { gte: from, lte: to } }, select: { date: true, name: true } }),
@@ -256,8 +264,8 @@ export class AttendanceController {
     const company = await companyRules(this.prisma);
     const leaveDates = new Map<string, string[]>(), halfDates = new Map<string, string[]>();
     for (const l of leaves) (l.half ? halfDates : leaveDates).set(l.employeeId, [...((l.half ? halfDates : leaveDates).get(l.employeeId) || []), l.fromDate.toISOString().slice(0, 10)]);
-    return { from, to, holidays, employees: emps.map(e => ({ leaveDates: leaveDates.get(e.id) || [], halfDates: halfDates.get(e.id) || [], id: e.id, name: e.name, employeeCode: e.employeeCode, photoUrl: e.photoUrl, department: e.department?.name, weeklyOffDays: e.shift?.weeklyOffDays ?? [0], minWorkMinutes: e.shift?.minWorkMinutes ?? 480,
-      records: e.records.map(r => { const { rules } = resolveRules(e.shift, company, e.attendanceRules), o = overtimeOf(r, rules); return { ...r, lateRemaining: lateBalance(r, rules).remaining, overMinutes: o.counted, overPending: o.status === 'PENDING' ? o.minutes : 0, needMinutes: forDay(rules, r.leaveHalf).minWorkMinutes }; }) })) };
+    return { from, to, holidays, employees: emps.map(e => ({ leaveDates: leaveDates.get(e.id) || [], halfDates: halfDates.get(e.id) || [], startedOn: localParts(e.joinedAt, 'Asia/Kolkata').date, id: e.id, name: e.name, employeeCode: e.employeeCode, photoUrl: e.photoUrl, department: e.department?.name, weeklyOffDays: e.shift?.weeklyOffDays ?? [0], minWorkMinutes: e.shift?.minWorkMinutes ?? 480,
+      records: e.records.map(r => { const { rules } = resolveRules(e.shift, company, e.attendanceRules), o = overtimeOf(r, rules); return { ...r, lateRemaining: lateBalance(r, rules).remaining, overMinutes: o.counted, overPending: o.status === 'PENDING' ? o.minutes : 0, needMinutes: forDay(rules, r).minWorkMinutes }; }) })) };
   }
 
   @Get('week')
@@ -373,6 +381,18 @@ export class AttendanceController {
     if (s.length < 3) throw new BadRequestException('Write the reason for this change');
     return s;
   }
+  /** How days look now, to keep the original and the changed values in the audit log. */
+  private async look(employeeId: string, dates: string[]) {
+    const rows = await this.prisma.attendanceRecord.findMany({ where: { employeeId, date: { in: dates.map(dateOnly) } }, select: { date: true, status: true, checkIn: true, checkOut: true, workMinutes: true } });
+    return Object.fromEntries(rows.map(r => [r.date.toISOString().slice(0, 10), { status: r.status, checkIn: r.checkIn, checkOut: r.checkOut, workMinutes: r.workMinutes }]));
+  }
+
+  /** Runs a correction and logs who, why, and the values before and after. */
+  private async corrected<T>(u: Principal, action: string, employeeId: string, dates: string[], meta: any, run: () => Promise<T>) {
+    const before = await this.look(employeeId, dates), r = await run();
+    await audit(this.prisma, u, action, employeeId, { ...meta, dates, before, after: await this.look(employeeId, dates) });
+    return r;
+  }
   private static STATUSES = ['PRESENT', 'HALF_DAY', 'ABSENT', 'WFH', 'LEAVE'];
   private static okDate = (d: any) => typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d);
 
@@ -414,9 +434,8 @@ export class AttendanceController {
     await this.scoped(u, b.employeeId);
     if (!Array.isArray(b.dates) || !b.dates.length || b.dates.length > 62 || !b.dates.every(AttendanceController.okDate)) throw new BadRequestException('Choose the days');
     if (!AttendanceController.STATUSES.includes(b.status)) throw new BadRequestException('Unknown status');
-    const r = await this.svc.adjustDays(u.id, b.employeeId, b.dates, b.status as any, { fullDay: !!b.fullDay, note: AttendanceController.reason(b.note) });
-    await audit(this.prisma, u, 'attendance.adjust', b.employeeId, b);
-    return r;
+    const note = AttendanceController.reason(b.note);
+    return this.corrected(u, 'attendance.adjust', b.employeeId, b.dates, { status: b.status, fullDay: !!b.fullDay, note }, () => this.svc.adjustDays(u.id, b.employeeId, b.dates, b.status as any, { fullDay: !!b.fullDay, note }));
   }
 
   /** Mark hours of a day as worked, e.g. ranges [{ from: '14:00', to: '15:00' }]. */
@@ -424,19 +443,16 @@ export class AttendanceController {
   async adjustHours(@User() u: Principal, @Body() b: { employeeId: string; date: string; ranges: { from: string; to: string }[]; note?: string }) {
     await this.scoped(u, b.employeeId);
     if (!AttendanceController.okDate(b.date) || !Array.isArray(b.ranges)) throw new BadRequestException('Choose the hours');
-    const r = await this.svc.addWorkedTime(u.id, b.employeeId, b.date, b.ranges.slice(0, 48), AttendanceController.reason(b.note));
-    await audit(this.prisma, u, 'attendance.adjust_hours', b.employeeId, b);
-    return r;
+    const note = AttendanceController.reason(b.note), ranges = b.ranges.slice(0, 48);
+    return this.corrected(u, 'attendance.adjust_hours', b.employeeId, [b.date], { ranges, note }, () => this.svc.addWorkedTime(u.id, b.employeeId, b.date, ranges, note));
   }
 
   @Delete('adjust/hours/:id')
   async removeHours(@User() u: Principal, @Param('id') id: string) {
-    const a = await this.prisma.attendanceAdjustment.findUnique({ where: { id } });
+    const a = await this.prisma.attendanceAdjustment.findUnique({ where: { id }, include: { record: { select: { date: true } } } });
     if (!a) throw new NotFoundException();
     await this.scoped(u, a.employeeId);
-    const r = await this.svc.removeWorkedTime(id);
-    await audit(this.prisma, u, 'attendance.adjust_remove', a.employeeId, { id });
-    return r;
+    return this.corrected(u, 'attendance.adjust_remove', a.employeeId, [a.record.date.toISOString().slice(0, 10)], { id, note: 'Marked hours removed' }, () => this.svc.removeWorkedTime(id));
   }
 
   /** Undo all admin changes of a day. */
@@ -444,9 +460,7 @@ export class AttendanceController {
   async reset(@User() u: Principal, @Body() b: { employeeId: string; date: string }) {
     await this.scoped(u, b.employeeId);
     if (!AttendanceController.okDate(b.date)) throw new BadRequestException('Invalid date');
-    const r = await this.svc.resetDay(b.employeeId, b.date);
-    await audit(this.prisma, u, 'attendance.adjust_reset', b.employeeId, b);
-    return r;
+    return this.corrected(u, 'attendance.adjust_reset', b.employeeId, [b.date], { note: 'Changes undone' }, () => this.svc.resetDay(b.employeeId, b.date));
   }
 
   /** Running additional hours of an employee's record: start and the last time the phone was seen in the office. */
@@ -476,10 +490,9 @@ export class AttendanceController {
   /** Manual check-in/out by an admin (fallback). */
   @Post('manual')
   async manual(@User() u: Principal, @Body() b: { employeeId: string; type: EventType; at?: string; note?: string }) {
-    AttendanceController.reason(b.note);
+    const note = AttendanceController.reason(b.note), at = b.at ? new Date(b.at) : new Date();
+    if (isNaN(+at) || +at > Date.now() + 60e3) throw new BadRequestException('Invalid time');
     if (!(await this.prisma.employee.findFirst({ where: { id: b.employeeId, ...employeeScope(u) } }))) throw new NotFoundException();
-    const r = await this.svc.punch(b.employeeId, { type: b.type, source: 'manual', at: b.at ? new Date(b.at) : undefined });
-    await audit(this.prisma, u, 'attendance.manual', b.employeeId, b);
-    return r;
+    return this.corrected(u, 'attendance.manual', b.employeeId, [localParts(at, 'Asia/Kolkata').date], { type: b.type, at, note }, () => this.svc.punch(b.employeeId, { type: b.type, source: 'manual', at: b.at ? at : undefined }));
   }
 }

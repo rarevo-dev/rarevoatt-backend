@@ -32,7 +32,7 @@ async function shown(month: string, leaves: any[]) {
   // Work from home on a day between two leave days.
   assert.deepEqual(await shown('2026-12', [req('2026-12-19', '2026-12-29', ['2026-12-19', '2026-12-29']), req('2026-12-23', '2026-12-23', ['2026-12-23'], 'WFH')]), [19, 23, 29]);
   // Month table of all employees: the same chosen days, per employee.
-  const db: any = { setting: { findMany: async () => [] }, holiday: { findMany: async () => [] }, employee: { findMany: async () => ['e1', 'e2'].map(id => ({ id, name: id, records: id === 'e2' ? [{ status: 'LATE', checkIn: new Date(), checkOut: new Date(), workMinutes: 452, lateMinutes: 42 }] : [] })) }, leaveRequest: { findMany: async () => [{ ...req('2026-12-19', '2026-12-29', ['2026-12-19', '2026-12-23', '2026-12-29']), employeeId: 'e1' }] } };
+  const db: any = { setting: { findMany: async () => [] }, holiday: { findMany: async () => [] }, employee: { findMany: async () => ['e1', 'e2'].map(id => ({ id, name: id, joinedAt: new Date('2026-12-01'), records: id === 'e2' ? [{ status: 'LATE', checkIn: new Date(), checkOut: new Date(), workMinutes: 452, lateMinutes: 42 }] : [] })) }, leaveRequest: { findMany: async () => [{ ...req('2026-12-19', '2026-12-29', ['2026-12-19', '2026-12-23', '2026-12-29']), employeeId: 'e1' }] } };
   const grid = await new AttendanceController(null as any, db).range({ kind: 'admin' } as any, '2026-12-01', '2026-12-31');
   assert.deepEqual(grid.employees.map(e => e.leaveDates), [['2026-12-19', '2026-12-23', '2026-12-29'], []]);
   assert.equal(grid.employees[1].records[0].lateRemaining, 28); // late 42 min, 14 of them made up

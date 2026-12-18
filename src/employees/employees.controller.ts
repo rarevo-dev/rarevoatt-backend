@@ -78,7 +78,7 @@ export class EmployeesController {
     const leaveLop = leave.types.reduce((a: number, t: any) => a + (month ? pick(t).lop : t.lop), 0);
     return {
       employee: e, year, month,
-      counts: { present: c.PRESENT + c.LATE, late: c.LATE, absent: c.ABSENT, halfDay: c.HALF_DAY, leave: c.LEAVE, holiday: c.HOLIDAY, open: c.WORKING, wfh, shortHours: short },
+      counts: { present: c.PRESENT + c.LATE + c.HALF_DAY + c.WFH + c.WORKING, late: c.LATE, absent: c.ABSENT, halfDay: c.HALF_DAY, leave: c.LEAVE, holiday: c.HOLIDAY, open: c.WORKING, wfh, shortHours: short },
       minutes: { work, late, lateMadeUp, lateRemaining, overtime: ot, extra, visit, break: brk, extraBreak, exits: exitMin },
       exits,
       wfh: leave.wfh,
