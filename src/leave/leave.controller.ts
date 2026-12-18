@@ -324,6 +324,21 @@ export class LeaveController {
     return this.prisma.leaveAdjustment.findMany({ where: { employeeId: id, year: +(year || new Date().getUTCFullYear()) }, orderBy: { createdAt: 'desc' } });
   }
 
+  /** Edit an admin change (days, month, reason). The old values are kept in the audit log. */
+  @Kind('admin') @Patch('adjustments/:adjId')
+  async editAdjustment(@User() u: Principal, @Param('adjId') adjId: string, @Body() b: { days?: number; reason?: string; month?: number }) {
+    const a = await this.prisma.leaveAdjustment.findUnique({ where: { id: adjId } });
+    if (!a) throw new NotFoundException();
+    await this.scoped(u, a.employeeId);
+    const data: any = {};
+    if (b.days !== undefined) { const d = Number(b.days); if (!Number.isFinite(d) || d === 0 || Math.abs(d) > 366) throw new BadRequestException('Enter the days (e.g. 2 or -1)'); data.days = Math.round(d * 100) / 100; }
+    if (b.reason !== undefined) { const r = String(b.reason).trim(); if (r.length < 3) throw new BadRequestException('A reason is required'); data.reason = r.slice(0, 300); }
+    if (b.month !== undefined) { const m = +b.month; if (!(m >= 1 && m <= 12)) throw new BadRequestException('Invalid month'); data.month = m; }
+    const upd = await this.prisma.leaveAdjustment.update({ where: { id: adjId }, data });
+    await audit(this.prisma, u, 'leave.adjust_edit', a.employeeId, { before: a, after: upd });
+    return upd;
+  }
+
   @Kind('admin') @Delete('adjustments/:adjId')
   async removeAdjustment(@User() u: Principal, @Param('adjId') adjId: string) {
     const a = await this.prisma.leaveAdjustment.findUnique({ where: { id: adjId } });
