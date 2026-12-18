@@ -216,7 +216,7 @@ export class AttendanceController {
     const [emps, holidays] = await Promise.all([
       this.prisma.employee.findMany({
         where: { active: true, ...employeeScope(u), departmentId: departmentId || undefined },
-        select: { id: true, name: true, employeeCode: true, photoUrl: true, department: { select: { name: true } }, shift: { select: { weeklyOffDays: true, minWorkMinutes: true } },
+        select: { id: true, name: true, employeeCode: true, photoUrl: true, department: { select: { name: true } }, shift: true, attendanceRules: true,
           records: { where: { date: { gte: from, lte: to } }, select: { date: true, status: true, checkIn: true, checkOut: true, workMinutes: true, lateMinutes: true, wfh: true, leaveDeduct: true, extraMinutes: true } } },
         orderBy: { name: 'asc' },
       }),
@@ -224,9 +224,12 @@ export class AttendanceController {
     ]);
     // Approved leave days, also those still to come (only the chosen dates).
     const leaves = calendarLeaves(await this.prisma.leaveRequest.findMany({ where: { employeeId: { in: emps.map(e => e.id) }, status: 'APPROVED', kind: { not: 'WFH' }, fromDate: { lte: to }, toDate: { gte: from } }, select: { employeeId: true, dates: true, fromDate: true, toDate: true } }), from, to);
+    const cover = await this.prisma.setting.findMany({ where: { key: 'lateCoverEvening' } });
+    const company = Object.fromEntries(cover.map(s => [s.key, s.value as any]));
     const leaveDates = new Map<string, string[]>();
     for (const l of leaves) leaveDates.set(l.employeeId, [...(leaveDates.get(l.employeeId) || []), l.fromDate.toISOString().slice(0, 10)]);
-    return { from, to, holidays, employees: emps.map(e => ({ leaveDates: leaveDates.get(e.id) || [], id: e.id, name: e.name, employeeCode: e.employeeCode, photoUrl: e.photoUrl, department: e.department?.name, weeklyOffDays: e.shift?.weeklyOffDays ?? [0], minWorkMinutes: e.shift?.minWorkMinutes ?? 480, records: e.records })) };
+    return { from, to, holidays, employees: emps.map(e => ({ leaveDates: leaveDates.get(e.id) || [], id: e.id, name: e.name, employeeCode: e.employeeCode, photoUrl: e.photoUrl, department: e.department?.name, weeklyOffDays: e.shift?.weeklyOffDays ?? [0], minWorkMinutes: e.shift?.minWorkMinutes ?? 480,
+      records: e.records.map(r => ({ ...r, lateRemaining: lateBalance(r, resolveRules(e.shift, company, e.attendanceRules).rules).remaining })) })) };
   }
 
   @Get('week')

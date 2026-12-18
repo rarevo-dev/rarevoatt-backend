@@ -1,6 +1,6 @@
 // Run: npx ts-node test/leave-balance.spec.ts
 import * as assert from 'assert';
-import { computeMonths as raw, displayMonths, yearTotals, DEFAULT_POLICY, cleanPolicy } from '../src/leave/leave.service';
+import { LeaveService, computeMonths as raw, displayMonths, yearTotals, DEFAULT_POLICY, cleanPolicy } from '../src/leave/leave.service';
 
 const computeMonths = (...a: Parameters<typeof raw>) => raw(...a);
 const D = (x: ReturnType<typeof raw>) => displayMonths(x);
@@ -67,7 +67,7 @@ assert.equal(sp.usedN[2], 2); assert.equal(sp.lop[2], 0); assert.equal(sp.months
 // 1.5 a month (18 a year): nothing in January, 3 days in February are all paid.
 sp = split({ ...DEFAULT_POLICY, yearly: 18 }, { 2: 3 });
 assert.equal(sp.usedN[2], 3); assert.equal(sp.lop[2], 0);
-// A new year starts fresh: January only has its own 1.17 (nothing carried from December).
+// Without an opening balance January only has its own 1.17.
 assert.equal(D(raw(DEFAULT_POLICY, 1, used({})))[0].carriedIn, 0);
 
 // Spec example: closing balance = opening + 1.1667 credit - approved leave used.
@@ -108,4 +108,36 @@ assert.equal(D(raw(DEFAULT_POLICY, 1, used({})))[0].carriedIn, 0);
 assert.deepEqual(cleanPolicy({ yearly: '16', monthly: null, monthlyLimit: '', carryForward: false, junk: 1 }), { yearly: 16, monthly: null, monthlyLimit: null, carryForward: false });
 assert.deepEqual(cleanPolicy({ yearly: -2, monthly: 'x' }), {});
 
-console.log('leave balance: all checks passed');
+// Across the year change, with the real service. Leave starts in December 2026, 1.17 a month.
+(async () => {
+  const at = (d: string) => new Date(d + 'T00:00:00Z');
+  const svc = (policy: any, leaves: string[] = [], adjustments: any[] = []) => new LeaveService({
+    setting: { findUnique: async () => null, findMany: async () => [] }, holiday: { findMany: async () => [] },
+    employee: { findUnique: async () => ({ leavePolicy: null, leavePolicyRef: { id: 'p', name: 'Company policy', ...DEFAULT_POLICY, ...policy }, shift: { weeklyOffDays: [] }, attendanceRules: null }) },
+    attendanceRecord: { findMany: async () => [] },
+    leaveAdjustment: { findMany: async ({ where }: any) => adjustments.filter(a => a.year === where.year) },
+    leaveRequest: { count: async () => 0, findMany: async ({ where }: any) => leaves.filter(d => at(d) >= where.toDate.gte && at(d) <= where.fromDate.lte).map(d => ({ id: d, kind: 'LEAVE', status: 'APPROVED', dates: [at(d)], fromDate: at(d), toDate: at(d), lopDates: [], paidDays: 1 })) },
+  } as any);
+  const jan = async (s: LeaveService) => D(await s.balance('e1', 2027))[0];
+  // December not used: its 1.17 is there in January, 2.33 with January's own.
+  let j = await jan(svc({}));
+  assert.equal(j.carriedIn, 1.17); assert.equal(j.usable, 2.33);
+  const t27 = yearTotals(await svc({}).balance('e1', 2027), 1);
+  assert.deepEqual([t27.opening, t27.entitled, t27.remainingYear], [1.17, 14, 15.17]);
+  // One day taken in December: only the rest moves.
+  assert.equal((await jan(svc({}, ['2026-12-21']))).carriedIn, 0.17);
+  // Four days taken with 1.17 built up: nothing moves, and the new year does not start below zero.
+  assert.equal((await jan(svc({}, [], [{ year: 2026, month: 12, kind: 'TAKEN', days: 4 }]))).carriedIn, 0);
+  // Carry forward off: nothing moves. Carry limit 1: only 1 moves.
+  assert.equal((await jan(svc({ carryForward: false }))).carriedIn, 0);
+  assert.equal((await jan(svc({ carryLimit: 1 }))).carriedIn, 1);
+  // And on into 2028: 1.17 + 14.
+  assert.equal(D(await svc({}).balance('e1', 2028))[0].carriedIn, 15.17);
+  // Two days in January are paid thanks to December; a third is loss of pay.
+  let q = await svc({}).split('e1', ['2027-01-04', '2027-01-05', '2027-01-06']);
+  assert.deepEqual([q.paid.length, q.lop.length], [2, 1]);
+  // One request over New Year: the December day is not counted again in January.
+  q = await svc({}).split('e1', ['2026-12-31', '2027-01-04', '2027-01-05']);
+  assert.deepEqual([q.paid, q.lop], [['2026-12-31', '2027-01-04'], ['2027-01-05']]);
+  console.log('leave balance: all checks passed');
+})().catch(e => { console.error(e); process.exit(1); });
