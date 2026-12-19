@@ -613,6 +613,10 @@ export class AttendanceService implements OnApplicationBootstrap {
     if (v.status === 'APPROVED' && +v.toAt > +end && (+v.fromAt <= +end || stillOut)) {
       const back = rec.events.find(x => x.type === 'EXTRA_IN' && +x.at >= +rec.checkOut!)?.at;
       end = back && +back < +v.toAt ? back : v.toAt;
+    } else if (v.status === 'REJECTED' && lastBreak?.type === 'BREAK_START' && +end > +lastBreak.at && +end <= +v.toAt) {
+      // Approval taken back, and the day had ended with this visit: it ends when they left the office, or with another approved visit.
+      const others = await this.prisma.clientVisit.findMany({ where: { employeeId: v.employeeId, date: v.date, status: 'APPROVED' } });
+      end = new Date(Math.max(+lastBreak.at, ...others.filter(o => +o.toAt > +lastBreak.at && +o.toAt <= +rec.checkOut!).map(o => +o.toAt)));
     }
     return this.finalize(rec.id, end);
   }

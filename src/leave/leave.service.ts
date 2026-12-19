@@ -156,9 +156,9 @@ export class LeaveService {
   }
 
   /** Per month (1..12) of a year: paid leave used, loss of pay, extra paid days and work-from-home days. */
-  private async byMonth(employeeId: string, year: number, excludeRequestId?: string) {
+  private async byMonth(employeeId: string, year: number, excludeRequestId?: string | string[]) {
     const from = new Date(Date.UTC(year, 0, 1)), to = new Date(Date.UTC(year, 11, 31));
-    const reqs = await this.prisma.leaveRequest.findMany({ where: { employeeId, status: 'APPROVED', fromDate: { lte: to }, toDate: { gte: from }, id: excludeRequestId ? { not: excludeRequestId } : undefined } });
+    const reqs = await this.prisma.leaveRequest.findMany({ where: { employeeId, status: 'APPROVED', fromDate: { lte: to }, toDate: { gte: from }, id: excludeRequestId ? { notIn: [excludeRequestId].flat() } : undefined } });
     const used = Array(13).fill(0), lop = Array(13).fill(0), extra = Array(13).fill(0), wfh = Array(13).fill(0);
     const worked = await this.workedOnLeave(employeeId, from, to);
     for (const r of reqs) {
@@ -183,7 +183,7 @@ export class LeaveService {
    * balance; days used beyond the balance are not taken into the new year. `lastYearUsed`: days of the same request
    * that fall in last year.
    */
-  async balance(employeeId: string, year: number, extraUsed: Record<number, number> = {}, excludeRequestId?: string, lastYearUsed = 0): Promise<MonthBalance[]> {
+  async balance(employeeId: string, year: number, extraUsed: Record<number, number> = {}, excludeRequestId?: string | string[], lastYearUsed = 0): Promise<MonthBalance[]> {
     const { effective, joinedAt } = await this.policyFor(employeeId);
     // Leave builds up from the month the company started using RarevoAtt (Setting "leaveStart", default 2026-12):
     // that year only from that month (2026: December's 1.17), every later year from January.
@@ -201,7 +201,7 @@ export class LeaveService {
   }
 
   /** Splits days into paid (from the pool) and loss of pay, using what each month still allows. */
-  async split(employeeId: string, dates: string[], excludeRequestId?: string, weight: number | ((date: string) => number) = 1) {
+  async split(employeeId: string, dates: string[], excludeRequestId?: string | string[], weight: number | ((date: string) => number) = 1) {
     const days = await this.workingDays(employeeId, dates);
     const paid: string[] = [], lop: string[] = [];
     const { effective: pol } = await this.policyFor(employeeId);
@@ -243,10 +243,10 @@ export class LeaveService {
    * Work-from-home days of a month (1..12): approved and waiting, against the monthly limit (null = no limit).
    * Counts working days of WFH requests; excludeRequestId leaves one request out.
    */
-  async wfhMonth(employeeId: string, year: number, month: number, excludeRequestId?: string) {
+  async wfhMonth(employeeId: string, year: number, month: number, excludeRequestId?: string | string[]) {
     const from = new Date(Date.UTC(year, month - 1, 1)), to = new Date(Date.UTC(year, month, 0));
     const [reqs, { rules }] = await Promise.all([
-      this.prisma.leaveRequest.findMany({ where: { employeeId, kind: 'WFH', status: { in: ['APPROVED', 'PENDING'] }, fromDate: { lte: to }, toDate: { gte: from }, id: excludeRequestId ? { not: excludeRequestId } : undefined } }),
+      this.prisma.leaveRequest.findMany({ where: { employeeId, kind: 'WFH', status: { in: ['APPROVED', 'PENDING'] }, fromDate: { lte: to }, toDate: { gte: from }, id: excludeRequestId ? { notIn: [excludeRequestId].flat() } : undefined } }),
       loadRules(this.prisma, employeeId),
     ]);
     let approved = 0, pending = 0;

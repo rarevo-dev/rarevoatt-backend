@@ -17,6 +17,7 @@ const kindLabel = (k: string, type?: string | null) => (k === 'WFH' ? 'work from
 
 interface Part { half: string | null; leaveFrom: string | null; leaveTo: string | null; weight: number }
 type PartBody = { kind?: string; half?: string | null; parts?: Record<string, string> };
+type EditBody = PartBody & { leaveTypeId?: string; dates?: string[]; reason?: string; note?: string; acceptLop?: boolean };
 
 /** Dates from the app: a list of days, or a from–to range (older app versions). */
 function datesFrom(b: { dates?: string[]; fromDate?: string; toDate?: string }) {
@@ -212,11 +213,11 @@ export class LeaveController {
 
   /** Employee: before sending, how many of these days are paid and how many loss of pay. */
   @Kind('employee') @Post('preview')
-  async preview(@User() u: Principal, @Body() b: PartBody & { dates?: string[]; fromDate?: string; toDate?: string }) {
-    const all = datesFrom(b);
+  async preview(@User() u: Principal, @Body() b: PartBody & { id?: string; dates?: string[]; fromDate?: string; toDate?: string }) {
+    const all = datesFrom(b), old = b.id ? await this.together(b.id, { employeeId: u.id }) : []; // changing a request: its own days are free again
     if (b.kind && b.kind !== 'LEAVE') { const days = await this.leave.workingDays(u.id, all); return { days: days.length, paid: 0, lop: 0, paidDates: [], lopDates: [], skipped: all.length - days.length }; }
     const part = await this.partsOf(u.id, b), w = (l: string[]) => r2(l.reduce((t, d) => t + part(d).weight, 0));
-    const { days, paid, lop } = await this.leave.split(u.id, all, undefined, d => part(d).weight);
+    const { days, paid, lop } = await this.leave.split(u.id, all, old.map(r => r.id), d => part(d).weight);
     return { days: w(days), paid: w(paid), lop: w(lop), paidDates: paid, lopDates: lop, skipped: all.length - days.length };
   }
 
@@ -230,53 +231,125 @@ export class LeaveController {
   }
 
   /**
-   * LEAVE: paid from the pool where the month allows it, the rest loss of pay (needs acceptLop).
+   * Checks a request and works out its days. LEAVE: paid from the pool where the month allows it, the rest loss of pay.
    * EXTRA: more leave than the balance allows (e.g. sick); reason needed; the admin decides paid or loss of pay.
-   * WFH: work from home on these days; reason needed.
+   * WFH: work from home on these days; reason needed. `old`: the rows this replaces; `admin`: set by the admin, no WFH limit.
    */
-  @Kind('employee') @Post('requests')
-  async request(@User() u: Principal, @Body() b: PartBody & { leaveTypeId?: string; dates?: string[]; fromDate?: string; toDate?: string; reason?: string; acceptLop?: boolean }) {
-    const kind: ReqKind = KINDS.includes(b.kind as any) ? (b.kind as ReqKind) : 'LEAVE';
-    const reason = typeof b.reason === 'string' ? b.reason.trim().slice(0, 1000) : '';
-    if (kind !== 'LEAVE' && reason.length < 3) throw new BadRequestException(kind === 'WFH' ? 'Write why you need to work from home' : 'Write the reason for the extra leave');
+  private async plan(employeeId: string, kind: ReqKind, b: EditBody & { fromDate?: string; toDate?: string }, old: string[] = [], admin = false) {
     const type = b.leaveTypeId ? await this.prisma.leaveType.findUnique({ where: { id: b.leaveTypeId } }) : null;
     if (b.leaveTypeId && !type) throw new BadRequestException('Unknown leave reason');
     if (kind === 'EXTRA' && !type) throw new BadRequestException('Choose the kind of leave (e.g. Sick, Other)');
-    const all = datesFrom(b), part = await this.partsOf(u.id, { ...b, kind }), sum = (l: string[]) => r2(l.reduce((t, d) => t + part(d).weight, 0));
+    const all = datesFrom(b), part = await this.partsOf(employeeId, { ...b, kind }), sum = (l: string[]) => r2(l.reduce((t, d) => t + part(d).weight, 0));
     let days: string[], paid: string[] = [], lop: string[] = [];
-    if (kind === 'LEAVE') ({ days, paid, lop } = await this.leave.split(u.id, all, undefined, d => part(d).weight));
-    else days = await this.leave.workingDays(u.id, all);
+    if (kind === 'LEAVE') ({ days, paid, lop } = await this.leave.split(employeeId, all, old, d => part(d).weight));
+    else days = await this.leave.workingDays(employeeId, all);
     if (!days.length) throw new BadRequestException('The chosen days are holidays or weekly offs');
-    if (kind === 'WFH') {
+    if (kind === 'WFH' && !admin) {
       // Monthly work-from-home limit (approved + waiting days), per month of the chosen days.
       const byMonth = new Map<string, number>();
       for (const d of days) byMonth.set(d.slice(0, 7), (byMonth.get(d.slice(0, 7)) || 0) + 1);
       for (const [ym, n] of byMonth) {
-        const w = await this.leave.wfhMonth(u.id, +ym.slice(0, 4), +ym.slice(5, 7));
+        const w = await this.leave.wfhMonth(employeeId, +ym.slice(0, 4), +ym.slice(5, 7), old);
         if (w.limit != null && w.used + w.pending + n > w.limit) {
           const mon = new Date(ym + '-01T00:00:00Z').toLocaleString('en-IN', { month: 'long', timeZone: 'UTC' });
           throw new BadRequestException(`You can work from home ${w.limit} day(s) in ${mon}. ${w.left ? `${w.left} left.` : 'None left.'}${w.pending ? ` (${w.pending} waiting for approval)` : ''}`);
         }
       }
     }
-    const overlap = await this.prisma.leaveRequest.findFirst({ where: { employeeId: u.id, status: { in: ['PENDING', 'APPROVED'] }, OR: [{ dates: { hasSome: days.map(dateOnly) } }, { dates: { isEmpty: true }, fromDate: { lte: dateOnly(days[days.length - 1]) }, toDate: { gte: dateOnly(days[0]) } }] } });
-    if (overlap) throw new BadRequestException(`You already have a ${kindLabel(overlap.kind)} request on one of these days`);
-    if (lop.length && !b.acceptLop && b.dates) throw new BadRequestException(`${sum(lop)} of these days would be loss of pay. Confirm to send.`);
+    const overlap = await this.prisma.leaveRequest.findFirst({ where: { employeeId, ...(old.length ? { id: { notIn: old } } : {}), status: { in: ['PENDING', 'APPROVED'] }, OR: [{ dates: { hasSome: days.map(dateOnly) } }, { dates: { isEmpty: true }, fromDate: { lte: dateOnly(days[days.length - 1]) }, toDate: { gte: dateOnly(days[0]) } }] } });
+    if (overlap) throw new BadRequestException(`${admin ? 'There is already' : 'You already have'} a ${kindLabel(overlap.kind)} request on one of these days`);
+    if (lop.length && !b.acceptLop && b.dates && !admin) throw new BadRequestException(`${sum(lop)} of these days would be loss of pay. Confirm to send.`);
     // One row per kind of part (full days, mornings, evenings, each time range), answered together by the admin.
     const groups = new Map<string, string[]>();
     for (const d of days) { const p = part(d), k = [p.half, p.leaveFrom, p.leaveTo].join('|'); groups.set(k, [...(groups.get(k) || []), d]); }
-    const groupId = groups.size > 1 ? randomUUID() : null, made = [];
-    for (const list of groups.values()) {
+    const groupId = groups.size > 1 ? randomUUID() : null;
+    const rows = [...groups.values()].map(list => {
       const p = part(list[0]), inPaid = list.filter(d => paid.includes(d)), inLop = list.filter(d => lop.includes(d));
-      made.push(await this.prisma.leaveRequest.create({
-        data: { employeeId: u.id, kind, groupId, half: p.half, leaveFrom: p.leaveFrom, leaveTo: p.leaveTo, weight: p.half ? p.weight : null, leaveTypeId: kind === 'WFH' ? null : type?.id ?? null, dates: list.map(dateOnly), fromDate: dateOnly(list[0]), toDate: dateOnly(list[list.length - 1]), reason: reason || null, paidDays: sum(inPaid), lopDays: sum(inLop), lopDates: inLop.map(dateOnly) },
-        include: { employee: true, leaveType: true },
-      }));
-    }
+      return { employeeId, kind, groupId, half: p.half, leaveFrom: p.leaveFrom, leaveTo: p.leaveTo, weight: p.half ? p.weight : null, leaveTypeId: kind === 'WFH' ? null : type?.id ?? null, dates: list.map(dateOnly), fromDate: dateOnly(list[0]), toDate: dateOnly(list[list.length - 1]), paidDays: sum(inPaid), lopDays: sum(inLop), lopDates: inLop.map(dateOnly) };
+    });
+    const text = days.map(d => (part(d).half ? `${d} (${partName(part(d))})` : d)).join(', ');
+    return { days, lop, rows, text, total: sum(days), lopTotal: sum(lop), type };
+  }
+
+  private reasonOf(kind: ReqKind, v: any) {
+    const reason = typeof v === 'string' ? v.trim().slice(0, 1000) : '';
+    if (kind !== 'LEAVE' && reason.length < 3) throw new BadRequestException(kind === 'WFH' ? 'Write why you need to work from home' : 'Write the reason for the extra leave');
+    return reason;
+  }
+
+  @Kind('employee') @Post('requests')
+  async request(@User() u: Principal, @Body() b: EditBody & { fromDate?: string; toDate?: string }) {
+    const kind: ReqKind = KINDS.includes(b.kind as any) ? (b.kind as ReqKind) : 'LEAVE', reason = this.reasonOf(kind, b.reason);
+    const p = await this.plan(u.id, kind, b), made = [];
+    for (const data of p.rows) made.push(await this.prisma.leaveRequest.create({ data: { ...data, reason: reason || null }, include: { employee: true, leaveType: true } }));
     const r = made[0];
     const title = kind === 'WFH' ? 'New work from home request' : kind === 'EXTRA' ? 'New extra leave request' : 'New leave request';
-    await this.notify.toAdmins(kind === 'WFH' ? 'wfh_request' : 'leave_request', title, `${r.employee.name} (${r.employee.employeeCode}) asked for ${kindLabel(kind, r.leaveType?.name)} for ${sum(days)} day(s): ${days.map(d => (part(d).half ? `${d} (${partName(part(d))})` : d)).join(', ')}${lop.length ? ` (${sum(lop)} loss of pay)` : ''}${reason ? `. Reason: ${reason.slice(0, 160)}` : ''}.`);
+    await this.notify.toAdmins(kind === 'WFH' ? 'wfh_request' : 'leave_request', title, `${r.employee.name} (${r.employee.employeeCode}) asked for ${kindLabel(kind, r.leaveType?.name)} for ${p.total} day(s): ${p.text}${p.lop.length ? ` (${p.lopTotal} loss of pay)` : ''}${reason ? `. Reason: ${reason.slice(0, 160)}` : ''}.`);
     return r;
+  }
+
+  /** The rows of one request: dates with different parts asked for together are separate rows. */
+  private async together(id: string, where: { employeeId?: string } = {}) {
+    const r = await this.prisma.leaveRequest.findFirst({ where: { id, ...where } });
+    if (!r) throw new NotFoundException();
+    return r.groupId ? this.prisma.leaveRequest.findMany({ where: { groupId: r.groupId, status: r.status }, orderBy: { fromDate: 'asc' } }) : [r];
+  }
+
+  /** "17 Dec, 19 Dec (morning)": what a request was before it was changed. */
+  private asText(rows: any[]) {
+    return rows.flatMap(r => requestDates(r).map(d => ({ d, t: `${new Date(d + 'T00:00:00Z').toLocaleDateString('en-IN', { day: 'numeric', month: 'short', timeZone: 'UTC' })}${r.half ? ` (${partName(r)})` : ''}` }))).sort((a, b) => a.d.localeCompare(b.d)).map(x => x.t).join(', ');
+  }
+
+  /** Puts new rows in place of the old ones, in one step. The first rows keep their ids and when they were asked for. */
+  private async replace(old: any[], rows: any[], more: any) {
+    const was = this.asText(old);
+    await this.prisma.$transaction(async tx => {
+      const gone = await tx.leaveRequest.deleteMany({ where: { id: { in: old.map(r => r.id) }, status: old[0].status } });
+      if (gone.count !== old.length) throw new BadRequestException('This request was just answered. Open it again.');
+      for (const [i, data] of rows.entries()) await tx.leaveRequest.create({ data: { ...data, ...(old[i] ? { id: old[i].id } : {}), createdAt: old[0].createdAt, changedAt: new Date(), changedFrom: was, ...more } });
+    });
+    return was;
+  }
+
+  /**
+   * Employee changes their own request: dates, full / half day or hours, kind of leave, reason. A waiting request stays
+   * waiting. An approved one that has not started needs the admin's approval again; until then its days are not leave.
+   */
+  @Kind('employee') @Put('requests/:id')
+  async edit(@User() u: Principal, @Param('id') id: string, @Body() b: EditBody) {
+    const old = await this.together(id, { employeeId: u.id }), r = old[0], kind = r.kind as ReqKind, approved = r.status === 'APPROVED';
+    if (!approved && r.status !== 'PENDING') throw new BadRequestException(`This request was ${r.status.toLowerCase()}. Send a new one.`);
+    if (approved && old.some(x => requestDates(x)[0] <= new Date().toISOString().slice(0, 10))) throw new BadRequestException('This leave has started. Ask your admin to change it.');
+    const reason = this.reasonOf(kind, b.reason ?? r.reason), p = await this.plan(u.id, kind, b, old.map(x => x.id));
+    const was = await this.replace(old, p.rows, { reason: reason || null, status: 'PENDING', changedBy: 'employee' });
+    if (approved) await this.undoDays(old);
+    const e = await this.prisma.employee.findUnique({ where: { id: u.id } });
+    await this.notify.toAdmins(kind === 'WFH' ? 'wfh_request' : 'leave_request', `${kind === 'WFH' ? 'Work from home' : 'Leave'} request changed`, `${e?.name} (${e?.employeeCode}) changed ${approved ? 'an approved' : 'a waiting'} ${kindLabel(kind, p.type?.name)} request from ${was} to ${p.text}${p.lop.length ? ` (${p.lopTotal} loss of pay)` : ''}.${approved ? ' It needs your approval again.' : ''}`);
+    return { ok: true, status: 'PENDING', days: p.total };
+  }
+
+  /** Admin changes a waiting or approved request. Approved stays approved: balance and days are worked out again. */
+  @Kind('admin') @Put('requests/:id/edit')
+  async adminEdit(@User() u: Principal, @Param('id') id: string, @Body() b: EditBody) {
+    const old = await this.together(id), r = old[0], kind = r.kind as ReqKind, approved = r.status === 'APPROVED';
+    await this.scoped(u, r.employeeId);
+    if (!approved && r.status !== 'PENDING') throw new BadRequestException('Only waiting or approved requests can be changed');
+    const note = typeof b.note === 'string' && b.note.trim() ? b.note.trim().slice(0, 500) : null;
+    const p = await this.plan(r.employeeId, kind, { ...b, leaveTypeId: b.leaveTypeId || r.leaveTypeId || undefined }, old.map(x => x.id), true);
+    if (approved && kind === 'EXTRA') for (const x of p.rows) { // keeps the admin's answer: paid or loss of pay
+      const n = r2(x.dates.length * dayWeight(x));
+      Object.assign(x, r.extraPaid ? { paidDays: n } : { lopDays: n, lopDates: x.dates });
+    }
+    const was = await this.replace(old, p.rows, { reason: r.reason, status: r.status, decidedBy: approved ? u.id : null, decidedAt: approved ? new Date() : null, extraPaid: r.extraPaid, adminNote: note ?? r.adminNote, changedBy: 'admin' });
+    if (approved) {
+      await this.undoDays(old);
+      for (const x of p.rows) await this.applyDays(x, x.dates.map(d => d.toISOString().slice(0, 10)), x.lopDates.map(d => d.toISOString().slice(0, 10)));
+    }
+    const what = kindLabel(kind, p.type?.name), sum = (k: 'paidDays' | 'lopDays') => r2(p.rows.reduce((t, x) => t + x[k], 0));
+    await this.notify.toEmployee(r.employeeId, `${kind === 'WFH' ? 'wfh' : 'leave'}_changed`, `Your ${what} was changed by your admin`,
+      `It was ${was}. Now: ${p.text}${kind === 'WFH' || !approved ? '' : ` (${sum('paidDays')} paid, ${sum('lopDays')} loss of pay)`}.${approved ? '' : ' It is still waiting for approval.'}${note ? ` Note: ${note}` : ''}`);
+    await audit(this.prisma, u, 'leave.edit', id, { from: was, to: p.text, note });
+    return { ok: true, status: r.status, days: p.total, paid: sum('paidDays'), lop: sum('lopDays') };
   }
 
   /** Employee can cancel a request that is still waiting. */
@@ -305,9 +378,15 @@ export class LeaveController {
 
   private async cancelApproved(id: string, by: string, note?: string) {
     const r = await this.prisma.leaveRequest.update({ where: { id }, data: { status: 'CANCELLED', cancelledAt: new Date(), cancelledBy: by, adminNote: note?.slice(0, 500) || undefined } });
-    // Days already marked as leave (without check-in) are no longer leave: past days follow the normal absence rule.
+    await this.undoDays([r]);
+    await this.notify.toEmployee(r.employeeId, 'leave_cancelled', 'Leave cancelled', `Your ${kindLabel(r.kind)} for ${requestDates(r).join(', ')} was cancelled${by.startsWith('admin') ? ' by your admin' : ''}. ${r.kind === 'WFH' ? '' : 'The days are back in your balance.'}${note ? ` Note: ${note}` : ''}`);
+    return r;
+  }
+
+  /** Days already marked as leave (without check-in) are no longer leave: past days follow the normal absence rule. */
+  private async undoDays(rows: any[]) {
     const today = new Date().toISOString().slice(0, 10);
-    for (const d of requestDates(r)) {
+    for (const r of rows) for (const d of requestDates(r)) {
       if (r.half) { await this.att.applyLeave(r.employeeId, dateOnly(d)); continue; }
       const rec = await this.prisma.attendanceRecord.findUnique({ where: { employeeId_date: { employeeId: r.employeeId, date: dateOnly(d) } } });
       if (rec?.checkIn) { await this.att.applyLeave(r.employeeId, dateOnly(d)); continue; } // worked that day: counted as a normal day again
@@ -315,8 +394,17 @@ export class LeaveController {
       if (d >= today) await this.prisma.attendanceRecord.delete({ where: { id: rec.id } });
       else await this.prisma.attendanceRecord.update({ where: { id: rec.id }, data: { status: 'ABSENT', leaveDeduct: await this.leave.absenceDeduct(r.employeeId, dateOnly(d)) } });
     }
-    await this.notify.toEmployee(r.employeeId, 'leave_cancelled', 'Leave cancelled', `Your ${kindLabel(r.kind)} for ${requestDates(r).join(', ')} was cancelled${by.startsWith('admin') ? ' by your admin' : ''}. ${r.kind === 'WFH' ? '' : 'The days are back in your balance.'}${note ? ` Note: ${note}` : ''}`);
-    return r;
+  }
+
+  /** Approved: the records of these days follow the leave. */
+  private async applyDays(r: { employeeId: string; kind: string; half?: string | null }, days: string[], lop: string[]) {
+    for (const d of days) {
+      const date = dateOnly(d), away = { employeeId: r.employeeId, date, checkIn: null };
+      if (r.half) { await this.att.applyLeave(r.employeeId, date); continue; } // they still work the rest of the day
+      if (r.kind === 'WFH') { await this.prisma.attendanceRecord.updateMany({ where: { ...away, status: 'ABSENT' }, data: { status: 'WFH', leaveDeduct: null } }); continue; }
+      await this.prisma.attendanceRecord.updateMany({ where: { ...away, status: { in: ['ABSENT', 'LEAVE'] } }, data: { status: 'LEAVE', leaveDeduct: lop.includes(d) ? 'LOP' : null } });
+      await this.att.applyLeave(r.employeeId, date); // already worked that day
+    }
   }
 
   /** Admin: add (+) or take (-) leave days, with a reason. Counts in the given month of the year. */
@@ -439,14 +527,7 @@ export class LeaveController {
       data = { ...data, paidDays: r2(paid.length * dayWeight(cur)), lopDays: r2(lop.length * dayWeight(cur)), lopDates: lop.map(dateOnly) };
     }
     const r = await this.prisma.leaveRequest.update({ where: { id }, data });
-    if (b.status === 'APPROVED') {
-      for (const d of days) {
-        if (cur.half) await this.att.applyLeave(r.employeeId, dateOnly(d)); // they still work the rest of the day
-        else if (cur.kind === 'WFH') await this.prisma.attendanceRecord.updateMany({ where: { employeeId: r.employeeId, date: dateOnly(d), checkIn: null, status: 'ABSENT' }, data: { status: 'WFH', leaveDeduct: null } });
-        else await this.prisma.attendanceRecord.updateMany({ where: { employeeId: r.employeeId, date: dateOnly(d), checkIn: null, status: { in: ['ABSENT', 'LEAVE'] } }, data: { status: 'LEAVE', leaveDeduct: lop.includes(d) ? 'LOP' : null } });
-        if (!cur.half && cur.kind !== 'WFH') await this.att.applyLeave(r.employeeId, dateOnly(d)); // already worked that day
-      }
-    }
+    if (b.status === 'APPROVED') await this.applyDays(cur, days, lop);
     const what = kindLabel(cur.kind, cur.leaveType?.name);
     const detail = b.status !== 'APPROVED' ? '' : cur.kind === 'WFH' ? '' : cur.kind === 'EXTRA' ? (b.extraPaid ? ': paid' : ': loss of pay') : lop.length ? `: ${r2(paid.length * dayWeight(cur))} paid, ${r2(lop.length * dayWeight(cur))} loss of pay` : '';
     await this.notify.toEmployee(r.employeeId, `${cur.kind === 'WFH' ? 'wfh' : 'leave'}_${b.status.toLowerCase()}`, `${what[0].toUpperCase()}${what.slice(1)} ${b.status.toLowerCase()}`,

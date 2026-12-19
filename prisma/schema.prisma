@@ -449,6 +449,9 @@ model LeaveRequest {
   status      LeaveStatus @default(PENDING)
   decidedBy   String?
   decidedAt   DateTime?
+  changedAt   DateTime? // dates or time changed after it was sent
+  changedBy   String? // admin | employee
+  changedFrom String? // what it was before, as text
   createdAt   DateTime    @default(now())
 }
 
@@ -599,7 +602,7 @@ model ClientVisit {
   toAt        DateTime
   client      String
   purpose     String?
-  status      String    @default("PENDING") // PENDING | APPROVED | REJECTED
+  status      String    @default("PENDING") // PENDING | APPROVED | REJECTED | CANCELLED
   adminNote   String?
   decidedBy   String?
   decidedAt   DateTime?
@@ -609,6 +612,9 @@ model ClientVisit {
   extraStatus String? // PENDING | APPROVED | REJECTED
   extraReason String?
   extraNote   String?
+  changedAt   DateTime? // dates or time changed after it was sent
+  changedBy   String? // admin | employee
+  changedFrom String? // what it was before, as text
   createdAt   DateTime  @default(now())
 
   @@index([employeeId, date])

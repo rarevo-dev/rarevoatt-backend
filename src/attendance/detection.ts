@@ -114,3 +114,23 @@ export function sessionsOf(rec: { checkIn: Date | null; checkOut: Date | null },
   if (x) push(x.at, null, x, undefined, true);
   return out.sort((a, b) => +a.in - +b.in);
 }
+
+export interface DayVisit { id: string; client: string; fromAt: Date; toAt: Date; plannedTo: Date | null; extraTo: Date | null; extraStatus: string | null; extraReason: string | null; extraNote: string | null }
+/**
+ * The approved visits of a day with how long each ran over: away after its approved end (until they came back, or the
+ * shift end), as far as that time is loss of pay. `until` is when the gap ended, to offer as the real end of the visit.
+ */
+export function visitsOfDay(sessions: Pick<Session, 'type' | 'in' | 'out'>[], visits: DayVisit[], shiftEnd: Date | null, graceMinutes: number, lop: number) {
+  let left = lop;
+  return [...visits].sort((a, b) => +a.fromAt - +b.fromAt).map(v => {
+    const base = { id: v.id, client: v.client, fromAt: v.fromAt, toAt: v.toAt, plannedTo: v.plannedTo, extraTo: v.extraTo, extraStatus: v.extraStatus, extraReason: v.extraReason, extraNote: v.extraNote, over: 0, until: null as Date | null };
+    // Stayed until the approved end: a trip that ended with it. Back earlier: nothing ran over.
+    const stay = sessions.find(s => s.type === 'VISIT' && s.out && Math.abs(+s.out - +v.toAt) < 60e3);
+    if (!stay || !shiftEnd || !(left > 0)) return base;
+    const next = sessions.filter(s => +s.in >= +stay.out!).map(s => +s.in), until = Math.min(+shiftEnd, ...next), gap = Math.round((until - +stay.out!) / 60e3);
+    if (gap <= graceMinutes) return base;
+    const over = Math.min(gap, left);
+    left -= over;
+    return { ...base, over, until: new Date(until) };
+  });
+}

@@ -2,6 +2,7 @@
 import 'reflect-metadata';
 import * as assert from 'assert';
 import { AttendanceService } from '../src/attendance/attendance.service';
+import { sessionsOf, visitsOfDay } from '../src/attendance/detection';
 import { VisitsController } from '../src/visits/visits.controller';
 
 const DAY = new Date(Date.now() + 330 * 6e4 - 864e5).toISOString().slice(0, 10); // yesterday, office time
@@ -50,7 +51,7 @@ function setup(visits: [string, string, string][]) {
   await assert.rejects(x.api.requestExtra(emp, 'v0', { to: '' }), /Choose the time/);
   await x.api.requestExtra(emp, 'v0', { to: '18:00', reason: 'Meeting went on' });
   assert.ok(x.sent.includes('admin:visit_extra_request')); assert.equal(x.r.workMinutes, 360);
-  await assert.rejects(x.api.requestExtra(emp, 'v0', { to: '19:00' }), /already waiting/);
+  await x.api.requestExtra(emp, 'v0', { to: '19:00' }); assert.equal(+x.vs[0].extraTo, +t('19:00')); await x.api.requestExtra(emp, 'v0', { to: '18:00' }); // a waiting one can be changed
   await x.api.decideExtra(admin, 'v0', { status: 'APPROVED' });
   assert.equal(x.r.workMinutes, 480); assert.equal(x.r.status, 'PRESENT'); assert.equal(x.r.lateMinutes, 0);
   assert.equal(+x.vs[0].toAt, +t('18:00')); assert.equal(+x.vs[0].plannedTo, +t('16:00'));
@@ -96,6 +97,42 @@ function setup(visits: [string, string, string][]) {
   // Visit approved only after the day was closed: its hours count.
   await x.go('14:00', OUT); await x.svc.autoClose(t('18:15')); assert.equal(+x.r.checkOut, +t('14:00')); assert.equal(x.r.workMinutes, 240);
   await x.api.decide(admin, 'v0', { status: 'APPROVED' }); assert.equal(x.r.workMinutes, 360);
+  // An approved visit can be rejected later: its hours stop counting, the day ends when they left, a waiting request is closed.
+  x = setup([['13:00', '14:00', 'APPROVED']]); await x.go('13:00', OUT); await x.svc.endVisits(t('14:15')); assert.equal(x.r.workMinutes, 240);
+  // 10-1 work, 1-2 visit, 2-6 loss of pay: 4 h ran over, offered until the shift end.
+  const over = async (lop: number) => visitsOfDay(sessionsOf(x.r, x.r.events, t('18:00'), 15, t('23:00'), x.vs), x.vs, t('18:00'), 15, lop).map(v => [v.over, v.until && +v.until]);
+  assert.deepEqual(await over(240), [[240, +t('18:00')]]); assert.deepEqual(await over(0), [[0, null]]); assert.deepEqual(await over(60), [[60, +t('18:00')]]);
+  await x.api.requestExtra(emp, 'v0', { to: '18:00' });
+  await x.api.decide(admin, 'v0', { status: 'REJECTED', note: 'Client was closed' });
+  assert.equal(x.r.workMinutes, 180); assert.equal(+x.r.checkOut, +t('13:00')); assert.equal(x.vs[0].extraStatus, 'REJECTED'); assert.ok(x.sent.includes('visit_rejected'));
+  await assert.rejects(x.api.decide(admin, 'v0', { status: 'REJECTED' }), /already rejected/);
+  // Approved again: the hours are back.
+  await x.api.decide(admin, 'v0', { status: 'APPROVED' }); assert.equal(x.r.workMinutes, 240); assert.equal(+x.r.checkOut, +t('14:00'));
+  // Back in the office after the visit: rejecting only takes the visit hours away; the check-out stays.
+  x = setup([['13:00', '14:00', 'APPROVED']]); await x.go('13:00', OUT); await x.go('14:00', IN); await x.go('18:00', OUT); assert.equal(x.r.workMinutes, 480);
+  assert.deepEqual(await over(0), [[0, null]]);
+  await x.api.decide(admin, 'v0', { status: 'REJECTED' }); assert.equal(x.r.workMinutes, 420); assert.equal(+x.r.checkOut, +t('18:00'));
+  // Back one hour late: only that hour ran over.
+  x = setup([['13:00', '14:00', 'APPROVED']]); await x.go('13:00', OUT); await x.go('15:00', IN); await x.go('18:00', OUT); assert.deepEqual(await over(60), [[60, +t('15:00')]]);
+  // Admin sets the time. 1-2 pm visit, left at 1 and did not come back: until 4 pm gives 2 more hours without a request.
+  const set = (from: string, to: string, more: any = {}) => x.api.adminEdit(admin, 'v0', { date: DAY, from, to, client: 'Client', ...more });
+  x = setup([['13:00', '14:00', 'APPROVED']]); await x.go('13:00', OUT); await x.svc.endVisits(t('14:15'));
+  await x.api.requestExtra(emp, 'v0', { to: '18:00' }); await set('13:00', '16:00', { note: 'Until 4 only' });
+  assert.equal(x.r.workMinutes, 360); assert.equal(+x.r.checkOut, +t('16:00')); assert.deepEqual([x.vs[0].extraStatus, +x.vs[0].plannedTo, +x.vs[0].extraTo, x.vs[0].changedBy], ['APPROVED', +t('14:00'), +t('16:00'), 'admin']); assert.match(x.vs[0].changedFrom, /0?1:00 pm – 0?2:00 pm/i); assert.ok(x.sent.includes('visit_changed'));
+  // Shorter again: the day ends earlier. Cancelled: it ends when they left.
+  await set('13:00', '13:30'); assert.equal(x.r.workMinutes, 210); assert.equal(+x.r.checkOut, +t('13:30')); assert.deepEqual([x.vs[0].extraStatus, x.vs[0].plannedTo], [null, null]);
+  await assert.rejects(x.api.edit(emp, 'v0', { date: DAY, from: '13:00', to: '18:00', client: 'C' }), /has started/); await assert.rejects(x.api.cancel(emp, 'v0'), /has started/);
+  await x.api.adminCancel(admin, 'v0', { note: 'Not needed' }); assert.equal(x.vs[0].status, 'CANCELLED'); assert.equal(x.r.workMinutes, 180); assert.equal(+x.r.checkOut, +t('13:00'));
+  await assert.rejects(x.api.decide(admin, 'v0', { status: 'APPROVED' }), /was cancelled/); await assert.rejects(set('13:00', '14:00'), /Only waiting or approved/);
+  // Waiting: the employee changes it and it stays waiting; the admin sets other hours and approves in one go. Not over another visit.
+  x = setup([['13:00', '14:00', 'PENDING'], ['16:00', '17:00', 'APPROVED']]);
+  await x.api.edit(emp, 'v0', { date: DAY, from: '13:00', to: '15:00', client: 'New place', purpose: 'Demo' }); assert.deepEqual([x.vs[0].status, +x.vs[0].toAt, x.vs[0].client, x.vs[0].changedBy], ['PENDING', +t('15:00'), 'New place', 'employee']); assert.ok(x.sent.includes('admin:visit_request'));
+  await assert.rejects(x.api.edit(emp, 'v0', { date: DAY, from: '13:00', to: '16:30', client: 'C' }), /another visit/); await assert.rejects(x.api.edit(emp, 'v0', { date: DAY, from: '15:00', to: '13:00', client: 'C' }), /after start/);
+  await set('12:00', '13:00', { approve: true }); assert.deepEqual([x.vs[0].status, +x.vs[0].fromAt], ['APPROVED', +t('12:00')]);
+  // Approved and not started: changing it asks for approval again; it can be cancelled.
+  x = setup([['13:00', '14:00', 'APPROVED']]); x.vs[0].fromAt = new Date(Date.now() + 864e5); x.vs[0].toAt = new Date(Date.now() + 9e7);
+  await x.api.edit(emp, 'v0', { date: DAY, from: '13:00', to: '15:00', client: 'C' }); assert.equal(x.vs[0].status, 'PENDING'); await x.api.cancel(emp, 'v0'); assert.equal(x.vs[0].status, 'CANCELLED'); await assert.rejects(x.api.cancel(emp, 'v0'), /already cancelled/);
+
   // Ordinary exit without a visit: not touched by this.
   x = setup([]); await x.go('14:00', OUT); assert.equal(await x.svc.endVisits(t('17:00')), 0);
   console.log('visit extra time: all checks passed');

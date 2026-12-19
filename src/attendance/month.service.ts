@@ -3,7 +3,7 @@ import { PrismaService } from '../common/prisma.service';
 import { localParts, shiftTimes, zonedTime } from '../common/time';
 import { LeaveService, requestDates } from '../leave/leave.service';
 import { DayKind, ledgerDay, ledgerTotals } from './ledger';
-import { sessionsOf } from './detection';
+import { sessionsOf, visitsOfDay } from './detection';
 import { afterShiftOf, companyRules, resolveRules } from './rules';
 
 const iso = (d: Date) => d.toISOString().slice(0, 10);
@@ -48,7 +48,7 @@ export class MonthService {
     ]);
     const shown = emps.filter(e => e.active || e.records.length), ids = shown.map(e => e.id);
     const [visits, leaves, unsure] = await Promise.all([
-      this.prisma.clientVisit.findMany({ where: { employeeId: { in: ids }, status: 'APPROVED', ...inMonth }, select: { employeeId: true, date: true, fromAt: true, toAt: true } }),
+      this.prisma.clientVisit.findMany({ where: { employeeId: { in: ids }, status: 'APPROVED', ...inMonth }, select: { employeeId: true, date: true, id: true, client: true, fromAt: true, toAt: true, plannedTo: true, extraTo: true, extraStatus: true, extraReason: true, extraNote: true } }),
       this.prisma.leaveRequest.findMany({ where: { employeeId: { in: ids }, status: 'APPROVED', fromDate: { lte: to }, toDate: { gte: from } }, include: { leaveType: { select: { name: true } } } }),
       // The phone was not seen at the shift end: the leaving time is not known until an admin checks the day.
       this.prisma.attendanceException.findMany({ where: { employeeId: { in: ids }, ...inMonth, kind: 'NO_LOCATION_AT_END', status: 'OPEN' }, select: { employeeId: true, date: true } }),
@@ -68,8 +68,9 @@ export class MonthService {
         const r = rec.get(date), end = zonedTime(date, shiftEnd, tz), went = trips.filter(v => iso(v.date) === date);
         const x = ledgerDay({ afterShift: r ? afterShiftOf(r, r.events, went, r.adjustments ?? [], rules, end) : 0, date, today, startedOn, kind, leaveLop: lop, leaveHalf: kind === 'WORKDAY' ? l?.half : null, leaveWeight: l?.weight, halfLop: lop, rec: r ?? null, uncertain: uncertain.has(date), rules, lopFromShortage: lopSetting !== false });
         // When they came and left, trip by trip (only where single days are shown).
-        const sessions = withSessions && r?.checkIn ? sessionsOf(r, r.events, r.needMinutes === 0 ? null : end, e.shift?.exitDelayMinutes ?? 15, now, went).map(s => ({ type: s.type, in: s.in, out: s.out, minutes: s.minutes })) : undefined;
-        return { ...x, breakMinutes: r?.breakMinutes ?? 0, sessions, holiday: hol.get(date) ?? null, leave: l && kind !== 'OFF' && kind !== 'HOLIDAY' ? { kind: l.kind, name: l.leaveType?.name ?? null, lop, from: l.leaveFrom, to: l.leaveTo } : null };
+        const grace = e.shift?.exitDelayMinutes ?? 15, stays = r?.checkIn && (withSessions || went.length) ? sessionsOf(r, r.events, r.needMinutes === 0 ? null : end, grace, now, went) : [];
+        const sessions = withSessions && r?.checkIn ? stays.map(s => ({ type: s.type, in: s.in, out: s.out, minutes: s.minutes })) : undefined;
+        return { ...x, breakMinutes: r?.breakMinutes ?? 0, sessions, visits: visitsOfDay(stays, went, r?.needMinutes === 0 ? null : end, grace, x.lop), holiday: hol.get(date) ?? null, leave: l && kind !== 'OFF' && kind !== 'HOLIDAY' ? { kind: l.kind, name: l.leaveType?.name ?? null, lop, from: l.leaveFrom, to: l.leaveTo } : null };
       });
       return {
         // Set when the month does not start on the 1st for this person: joined, or attendance began, on that day.

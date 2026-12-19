@@ -1,3 +1,4 @@
+import { sessionsOf, visitsOfDay } from '../attendance/detection';
 import { lateSettled } from '../common/late.interceptor';
 import { afterShiftOf, companyRules, leavePart, overtimeOf, resolveRules, leaveTime } from '../attendance/rules';
 import { BadRequestException, Controller, Get, NotFoundException, Param, Query, Res } from '@nestjs/common';
@@ -13,6 +14,8 @@ import { rangeFor } from '../attendance/attendance.controller';
 import { dateOnly, localParts, shiftTimes, zonedTime } from '../common/time';
 
 const fmtT = (d?: Date | null) => d ? new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit' }).format(d) : '-';
+/** Records tab filters: with a client visit, a visit that ran over into loss of pay, waiting for an answer, loss of pay, part-day leave. */
+export const inFilter = (r: any, f: string) => (f === 'VISIT' ? r.visits.length > 0 : f === 'OVER' ? r.overMinutes > 0 : f === 'ASKED' ? r.visits.some((v: any) => v.extraStatus === 'PENDING') : f === 'LOP' ? r.lopMinutes > 0 || r.leaveDeduct === 'LOP' : f === 'HALF_LEAVE' ? !!r.leaveHalf : false);
 const fmtH = (m: number) => `${Math.floor(m / 60)}h ${m % 60}m`;
 
 @Kind('admin') @Controller('reports')
@@ -78,7 +81,9 @@ export class ReportsController {
         const went = mine.filter(v => +v.date === +r.date), tz = e.office?.timezone || 'Asia/Kolkata';
         const after = withDays ? afterShiftOf(r, r.events, went, r.adjustments, rules, zonedTime(r.date.toISOString().slice(0, 10), shiftTimes(e.shift).end, tz)) : 0;
         if (t.afterShift != null) t.afterShift += after;
-        if (withDays) rows.push({ afterShift: after, id: r.id, date: r.date, employeeId: e.id, name: e.name, employeeCode: e.employeeCode, status: r.status, leaveHalf: r.leaveHalf, leaveFrom: r.leaveFrom, leaveTo: r.leaveTo, time: r.leaveHalf ? leaveTime({ half: r.leaveHalf, leaveFrom: r.leaveFrom, leaveTo: r.leaveTo }, e.shift) : null, leaveUsed: r.leaveUsed, leaveDeduct: r.leaveDeduct, checkIn: r.checkIn, checkOut: r.checkOut, workMinutes: r.workMinutes, officeMinutes: Math.max(0, r.workMinutes - r.visitMinutes), visitMinutes: r.visitMinutes, lopMinutes: missing, extraMinutes: extra.counted, extraStatus: extra.status,
+        const end = r.needMinutes === 0 ? null : zonedTime(r.date.toISOString().slice(0, 10), shiftTimes(e.shift).end, tz), grace = e.shift?.exitDelayMinutes ?? 15;
+        const dayVisits = withDays && went.length ? visitsOfDay(sessionsOf(r, r.events, end, grace, new Date(), went), went, end, grace, missing) : [];
+        if (withDays) rows.push({ visits: dayVisits, overMinutes: dayVisits.reduce((t, v) => t + v.over, 0), afterShift: after, id: r.id, date: r.date, employeeId: e.id, name: e.name, employeeCode: e.employeeCode, status: r.status, leaveHalf: r.leaveHalf, leaveFrom: r.leaveFrom, leaveTo: r.leaveTo, time: r.leaveHalf ? leaveTime({ half: r.leaveHalf, leaveFrom: r.leaveFrom, leaveTo: r.leaveTo }, e.shift) : null, leaveUsed: r.leaveUsed, leaveWeight: r.leaveWeight, leaveDeduct: r.leaveDeduct, checkIn: r.checkIn, checkOut: r.checkOut, workMinutes: r.workMinutes, officeMinutes: Math.max(0, r.workMinutes - r.visitMinutes), visitMinutes: r.visitMinutes, lopMinutes: missing, extraMinutes: extra.counted, extraStatus: extra.status,
           parts: this.att.partsOf(r, went, e.shift, tz, rules.minWorkMinutes) });
       }
       return t;
@@ -157,8 +162,10 @@ export class ReportsController {
 
   @Get('export')
   async export(@User() u: Principal, @Query() q: any, @Res() res: Response) {
+    // Filters of the Records tab that are not a status: the same days as shown there.
+    const only = q.filter ? (await this.records(u, q)).rows.filter(r => inFilter(r, q.filter)).map(r => r.id as string) : null;
     const rows = await this.prisma.attendanceRecord.findMany({
-      where: { date: rangeFor(q), status: q.status || undefined, officeId: q.officeId || undefined, employeeId: q.employeeId || undefined, employee: { ...employeeScope(u), departmentId: q.departmentId || undefined } },
+      where: { id: only ? { in: only } : undefined, date: rangeFor(q), status: q.status || undefined, officeId: q.officeId || undefined, employeeId: q.employeeId || undefined, employee: { ...employeeScope(u), departmentId: q.departmentId || undefined } },
       include: { employee: { include: { department: true, shift: true } }, office: true }, orderBy: [{ date: 'asc' }, { employee: { name: 'asc' } }],
     });
     const company = await companyRules(this.prisma);
