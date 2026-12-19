@@ -1,5 +1,5 @@
 import { lateSettled } from '../common/late.interceptor';
-import { companyRules, overtimeOf, resolveRules } from '../attendance/rules';
+import { afterShiftOf, companyRules, leavePart, overtimeOf, resolveRules, leaveTime } from '../attendance/rules';
 import { BadRequestException, Controller, Get, NotFoundException, Param, Query, Res } from '@nestjs/common';
 import { AttendanceService } from '../attendance/attendance.service';
 import { MonthService } from '../attendance/month.service';
@@ -10,7 +10,7 @@ import PDFDocument = require('pdfkit');
 import { PrismaService } from '../common/prisma.service';
 import { Kind, Principal, User, employeeScope } from '../common/auth.guard';
 import { rangeFor } from '../attendance/attendance.controller';
-import { dateOnly, localParts } from '../common/time';
+import { dateOnly, localParts, shiftTimes, zonedTime } from '../common/time';
 
 const fmtT = (d?: Date | null) => d ? new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit' }).format(d) : '-';
 const fmtH = (m: number) => `${Math.floor(m / 60)}h ${m % 60}m`;
@@ -59,7 +59,7 @@ export class ReportsController {
     const from = new Date(Date.UTC(y, m ? m - 1 : 0, 1)), to = new Date(Date.UTC(y, m || 12, 0)), withDays = !!m || !!q.employeeId;
     const who = { ...employeeScope(u), id: q.employeeId || undefined, departmentId: q.departmentId || undefined };
     const [emps, visits, company] = await Promise.all([
-      this.prisma.employee.findMany({ where: who, orderBy: { name: 'asc' }, include: { shift: true, office: { select: { timezone: true } }, records: { where: { date: { gte: from, lte: to } }, orderBy: { date: 'desc' }, include: { events: { where: withDays ? undefined : { id: '' }, select: { id: true, type: true, at: true, source: true, method: true, verify: true, confidence: true } } } } } }),
+      this.prisma.employee.findMany({ where: who, orderBy: { name: 'asc' }, include: { shift: true, office: { select: { timezone: true } }, records: { where: { date: { gte: from, lte: to } }, orderBy: { date: 'desc' }, include: { events: { where: withDays ? undefined : { id: '' }, select: { id: true, type: true, at: true, source: true, method: true, verify: true, confidence: true } }, adjustments: { select: { fromAt: true, toAt: true } } } } } }),
       this.prisma.clientVisit.findMany({ where: { date: { gte: from, lte: to }, status: 'APPROVED', employee: who } }),
       companyRules(this.prisma),
     ]);
@@ -67,16 +67,19 @@ export class ReportsController {
     const rows: any[] = [];
     const employees = emps.filter(e => e.active || e.records.length).map(e => {
       const { rules } = resolveRules(e.shift, company, e.attendanceRules), mine = visits.filter(v => v.employeeId === e.id);
-      const t = { id: e.id, name: e.name, employeeCode: e.employeeCode, records: e.records.length, worked: 0, late: 0, halfDay: 0, absent: 0, leave: 0, visits: mine.length, visitMinutes: 0, workMinutes: 0, lopMinutes: 0, extraMinutes: 0 };
+      const t = { id: e.id, name: e.name, employeeCode: e.employeeCode, records: e.records.length, worked: 0, late: 0, halfDay: 0, absent: 0, leave: 0, visits: mine.length, visitMinutes: 0, workMinutes: 0, lopMinutes: 0, extraMinutes: 0, afterShift: withDays ? 0 : null as number | null };
       for (const r of e.records) {
-        const x = ledgerDay({ date: r.date.toISOString().slice(0, 10), today, startedOn: '', kind: 'WORKDAY', leaveHalf: r.leaveHalf, rec: r, rules, lopFromShortage }), missing = r.checkIn ? x.lop : 0, extra = { counted: x.extra, status: x.approval };
+        const x = ledgerDay({ date: r.date.toISOString().slice(0, 10), today, startedOn: '', kind: 'WORKDAY', leaveHalf: r.leaveHalf, leaveWeight: r.leaveWeight, rec: r, rules, lopFromShortage }), missing = r.checkIn ? x.lop : 0, extra = { counted: x.extra, status: x.approval };
         if (r.checkIn) t.worked++;
         if (r.status === 'LATE') t.late++; if (r.status === 'HALF_DAY') t.halfDay++;
-        if (r.status === 'ABSENT') t.absent += r.leaveHalf ? 0.5 : 1;
-        t.leave += r.status === 'LEAVE' ? 1 : r.leaveHalf ? 0.5 : 0;
+        if (r.status === 'ABSENT') t.absent += 1 - leavePart(r);
+        t.leave += r.leaveUsed ?? (r.status === 'LEAVE' ? 1 : leavePart(r));
         t.workMinutes += r.workMinutes; t.visitMinutes += r.visitMinutes; t.lopMinutes += missing; t.extraMinutes += extra.counted;
-        if (withDays) rows.push({ id: r.id, date: r.date, employeeId: e.id, name: e.name, employeeCode: e.employeeCode, status: r.status, leaveHalf: r.leaveHalf, leaveDeduct: r.leaveDeduct, checkIn: r.checkIn, checkOut: r.checkOut, workMinutes: r.workMinutes, officeMinutes: Math.max(0, r.workMinutes - r.visitMinutes), visitMinutes: r.visitMinutes, lopMinutes: missing, extraMinutes: extra.counted, extraStatus: extra.status,
-          parts: this.att.partsOf(r, mine.filter(v => +v.date === +r.date), e.shift, e.office?.timezone || 'Asia/Kolkata', rules.minWorkMinutes) });
+        const went = mine.filter(v => +v.date === +r.date), tz = e.office?.timezone || 'Asia/Kolkata';
+        const after = withDays ? afterShiftOf(r, r.events, went, r.adjustments, rules, zonedTime(r.date.toISOString().slice(0, 10), shiftTimes(e.shift).end, tz)) : 0;
+        if (t.afterShift != null) t.afterShift += after;
+        if (withDays) rows.push({ afterShift: after, id: r.id, date: r.date, employeeId: e.id, name: e.name, employeeCode: e.employeeCode, status: r.status, leaveHalf: r.leaveHalf, leaveFrom: r.leaveFrom, leaveTo: r.leaveTo, time: r.leaveHalf ? leaveTime({ half: r.leaveHalf, leaveFrom: r.leaveFrom, leaveTo: r.leaveTo }, e.shift) : null, leaveUsed: r.leaveUsed, leaveDeduct: r.leaveDeduct, checkIn: r.checkIn, checkOut: r.checkOut, workMinutes: r.workMinutes, officeMinutes: Math.max(0, r.workMinutes - r.visitMinutes), visitMinutes: r.visitMinutes, lopMinutes: missing, extraMinutes: extra.counted, extraStatus: extra.status,
+          parts: this.att.partsOf(r, went, e.shift, tz, rules.minWorkMinutes) });
       }
       return t;
     });
@@ -102,18 +105,18 @@ export class ReportsController {
   async monthExport(@User() u: Principal, @Query() q: any, @Res() res: Response) {
     const month = ReportsController.month(q.month), list = await this.months.report(ReportsController.who(u, q), month);
     const h = (n: number) => (n ? `${n < 0 ? '-' : ''}${fmtH(Math.abs(n))}` : '0h');
-    const head = ['Employee', 'Employee ID', 'Present', 'Half days', 'Absent', 'Late days', 'Scheduled', 'Worked', 'Remaining', 'Extra', 'Extra waiting', 'Final balance', 'Loss of pay', 'Leave taken', 'Leave left (month)', 'Leave left (year)', 'Days to settle'];
-    const data = list.map(e => { const t = e.totals; return [e.name, e.employeeCode, t.present, t.halfDays, t.absent, t.lateDays, h(t.scheduled), h(t.worked), h(t.remaining), h(t.extra), h(t.extraPending), h(t.balance), h(t.lop), e.leave.taken, e.leave.leftMonth, e.leave.leftYear, t.incomplete]; });
+    const head = ['Employee', 'Employee ID', 'Present', 'Half days', 'Absent', 'Late days', 'Scheduled', 'Worked', 'In shift', 'After shift', 'Remaining', 'Extra', 'Extra waiting', 'Final balance', 'Loss of pay', 'Leave taken', 'Leave left (month)', 'Leave left (year)', 'Days to settle'];
+    const data = list.map(e => { const t = e.totals; return [e.name, e.employeeCode, t.present, t.halfDays, t.absent, t.lateDays, h(t.scheduled), h(t.worked), h(t.inShift), h(t.afterShift), h(t.remaining), h(t.extra), h(t.extraPending), h(t.balance), h(t.lop), e.leave.taken, e.leave.leftMonth, e.leave.leftYear, t.incomplete]; });
     const S = (k: keyof (typeof list)[number]['totals']) => list.reduce((t, e) => t + e.totals[k], 0), L = (k: 'taken' | 'leftMonth' | 'leftYear') => Math.round(list.reduce((t, e) => t + e.leave[k], 0) * 100) / 100;
-    if (list.length) data.push([`Total (${list.length})`, '', S('present'), S('halfDays'), S('absent'), S('lateDays'), h(S('scheduled')), h(S('worked')), h(S('remaining')), h(S('extra')), h(S('extraPending')), h(S('balance')), h(S('lop')), L('taken'), L('leftMonth'), L('leftYear'), S('incomplete')]);
+    if (list.length) data.push([`Total (${list.length})`, '', S('present'), S('halfDays'), S('absent'), S('lateDays'), h(S('scheduled')), h(S('worked')), h(S('inShift')), h(S('afterShift')), h(S('remaining')), h(S('extra')), h(S('extraPending')), h(S('balance')), h(S('lop')), L('taken'), L('leftMonth'), L('leftYear'), S('incomplete')]);
     // Same colours as on the screen: loss of pay and minus red, extra and plus green, zero neutral.
-    const color = (c: number, v: any) => (v === '0h' ? null : c === 12 || (c === 11 && String(v).startsWith('-')) ? 'DC5555' : c === 9 || c === 11 ? '16845B' : null);
+    const color = (c: number, v: any) => (v === '0h' ? null : c === 14 || (c === 13 && String(v).startsWith('-')) ? 'DC5555' : c === 11 || c === 13 ? '16845B' : null);
     const name = `monthly-report-${month}`;
     if (q.format === 'pdf') {
       res.setHeader('Content-Type', 'application/pdf'); res.setHeader('Content-Disposition', `attachment; filename="${name}.pdf"`);
       const doc = new PDFDocument({ size: 'A4', layout: 'landscape', margin: 24 }); doc.pipe(res);
       doc.fontSize(15).fillColor('#16845B').text(`RarevoAtt monthly report ${month}`).moveDown(0.5).fontSize(7);
-      const w = [92, 46, 38, 38, 38, 38, 50, 50, 50, 46, 46, 50, 50, 40, 42, 42, 38];
+      const w = [76, 42, 34, 34, 34, 34, 44, 44, 44, 44, 44, 42, 42, 46, 46, 38, 38, 38, 30];
       const line = (cols: any[], bold = false) => {
         let x = 24; const y = doc.y;
         cols.forEach((c, i) => { const col = bold ? null : color(i, c); doc.font(bold || col ? 'Helvetica-Bold' : 'Helvetica').fillColor(col ? `#${col}` : '#202923').text(String(c), x, y, { width: w[i] - 4, height: 18 }); x += w[i]; });
@@ -126,11 +129,19 @@ export class ReportsController {
     ws.addRow(head).font = { bold: true };
     for (const r of data) ws.addRow(r).eachCell((cell, c) => { const col = color(c - 1, cell.value); if (col) cell.font = { bold: true, color: { argb: `FF${col}` } }; });
     if (list.length) ws.lastRow!.eachCell(cell => { cell.font = { ...cell.font, bold: true }; cell.border = { top: { style: 'medium' } }; });
-    ds.addRow(['Date', 'Employee', 'Employee ID', 'Status', 'Check-in', 'Check-out', 'Late', 'Required', 'Worked', 'Remaining', 'Extra', 'Balance', 'Loss of pay', 'Settled']).font = { bold: true };
-    for (const e of list) for (const d of e.days) if (d.status || d.state !== 'NONE') ds.addRow([d.date, e.name, e.employeeCode, d.status, fmtT(d.checkIn), fmtT(d.checkOut), h(d.late), h(d.scheduled), h(d.worked), h(d.remaining), h(d.extra), h(d.balance), h(d.lop), d.state === 'DONE' ? 'Yes' : 'No']);
+    ds.addRow(['Date', 'Employee', 'Employee ID', 'Status', 'Check-in', 'Check-out', 'Late', 'Required', 'Worked', 'In shift', 'After shift', 'Remaining', 'Extra', 'Balance', 'Loss of pay', 'Settled']).font = { bold: true };
+    for (const e of list) for (const d of e.days) if (d.status || d.state !== 'NONE') ds.addRow([d.date, e.name, e.employeeCode, d.status, fmtT(d.checkIn), fmtT(d.checkOut), h(d.late), h(d.scheduled), h(d.worked), h(d.inShift), h(d.afterShift), h(d.remaining), h(d.extra), h(d.balance), h(d.lop), d.state === 'DONE' ? 'Yes' : 'No']);
     for (const s of [ws, ds]) { s.columns.forEach(c => (c.width = 15)); s.views = [{ state: 'frozen', ySplit: 1 }]; }
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'); res.setHeader('Content-Disposition', `attachment; filename="${name}.xlsx"`);
     await wb.xlsx.write(res); res.end();
+  }
+
+  /** One employee's week, month or year in hours, for their profile. */
+  @Get('period/:employeeId')
+  async period(@User() u: Principal, @Param('employeeId') id: string, @Query('period') period: string, @Query('date') date?: string) {
+    const r = await this.months.period({ AND: [employeeScope(u), { id }] }, period, date);
+    if (!r) throw new NotFoundException();
+    return r;
   }
 
   /** One employee's month, day by day, with the history of corrections. */

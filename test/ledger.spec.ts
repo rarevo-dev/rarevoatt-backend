@@ -7,7 +7,7 @@ import { AttendanceController, MyAttendanceController } from '../src/attendance/
 import { AttendanceService } from '../src/attendance/attendance.service';
 import { DayInput, LedgerRecord, ledgerDay, ledgerTotals } from '../src/attendance/ledger';
 import { MonthService } from '../src/attendance/month.service';
-import { resolveRules } from '../src/attendance/rules';
+import { afterShiftOf, resolveRules } from '../src/attendance/rules';
 import { AuthGuard } from '../src/common/auth.guard';
 import { workDay, zonedTime } from '../src/common/time';
 import { ReportsController } from '../src/reports/reports.controller';
@@ -54,7 +54,7 @@ function world(o: { holidays?: string[]; leaves?: any[]; settings?: any; shift?:
   };
   const report = async (month: string, now = '2027-06-01') => (await months.report({}, month, day(now)))[0];
   const on = async (date: string, now?: string) => { const d = (await report(date.slice(0, 7), now)).days.find(x => x.date === date)!; return d; };
-  return { recs, audits, adjustments, exceptions, settings, db, svc, months, work, report, on, at, when, emp };
+  return { leaves: o.leaves!, recs, audits, adjustments, exceptions, settings, db, svc, months, work, report, on, at, when, emp };
 }
 const nums = (d: any) => [d.worked, d.remaining, d.extra, d.balance];
 const pure = (x: Omit<Partial<DayInput>, 'rec'> & { rec?: any }) => ledgerDay({ date: '2026-12-21', today: '2026-12-31', startedOn: '2026-12-16', kind: 'WORKDAY', rules: free, lopFromShortage: true, ...x, rec: x.rec ? ({ id: 'r', date: day('2026-12-21'), checkIn: new Date(), checkOut: new Date(), workMinutes: 480, lateMinutes: 0, status: 'PRESENT', ...x.rec } as LedgerRecord) : null });
@@ -89,6 +89,31 @@ const pure = (x: Omit<Partial<DayInput>, 'rec'> & { rec?: any }) => ledgerDay({ 
 
   // Added on 23 December: not absent on the days before.
   const late = world(); late.emp.joinedAt = day('2026-12-23'); const lm = await late.report('2026-12'); assert.deepEqual([lm.days[21].state, lm.days[22].status, lm.totals.absent], ['NONE', 'ABSENT', 8]);
+  // Joined on the 21st: the first report covers the 21st to the 31st, the next month is a whole one like everyone else's.
+  const nj = world(); nj.emp.joinedAt = day('2027-03-21'); await nj.work('2027-03-22', '11:00', '18:00'); await nj.work('2027-03-23', '10:00', '19:00'); // 22 March 2027 is a Monday
+  let nr = await nj.report('2027-03'); assert.deepEqual([nr.from, nr.joinedInMonth, nr.days.filter((x: any) => x.state === 'DONE')[0].date], ['2027-03-21', true, '2027-03-21']);
+  assert.deepEqual([nr.totals.present, nr.totals.absent, nr.totals.late, nr.totals.extra, nr.totals.remaining, nr.totals.lop], [2, 7, 60, 60, 60, 60 + 7 * 480]);
+  // In the shift and after it, separately; both add up to the worked hours.
+  assert.deepEqual([nr.totals.worked, nr.totals.inShift, nr.totals.afterShift], [960, 900, 60]);
+  nr = await nj.report('2027-04'); assert.deepEqual([nr.from, nr.joinedInMonth, nr.totals.absent], [null, false, 26]); assert.equal((await nj.report('2027-02')).totals.absent, 0);
+  const at2 = (h: string) => zonedTime('2027-03-22', +h.slice(0, 2) * 60 + +h.slice(3), TZ), E = (type: string, h: string, source = 'app') => ({ type, at: at2(h), source }), R = (a: string, b: string, w: number, x = {}) => ({ checkIn: at2(a), checkOut: at2(b), workMinutes: w, ...x });
+  const after = (r: any, ev: any[] = [], man: any[] = [], now?: Date) => afterShiftOf(r, ev, [], man, free, at2('18:00'), now);
+  assert.equal(after(R('10:00', '18:00', 480)), 0); assert.equal(after(R('09:30', '20:00', 630)), 120); // early arrival belongs to the shift
+  assert.equal(after(R('10:00', '20:00', 480), [E('BREAK_START', '13:00', 'geofence'), E('BREAK_END', '15:00', 'geofence')]), 120); // away 2 h in the shift
+  assert.equal(after(R('10:00', '18:00', 570), [E('EXTRA_IN', '19:00'), E('EXTRA_OUT', '20:30')]), 90); // came back after the shift
+  assert.equal(after(R('10:00', '14:00', 420), [E('EXTRA_IN', '16:00'), E('EXTRA_OUT', '19:00')]), 60); // old additional hours over the shift end
+  assert.equal(after(R('10:00', '13:00', 300, { needMinutes: 0 })), 300); // weekly off: no shift
+  assert.equal(after(R('10:00', '17:00', 540), [], [{ fromAt: at2('17:00'), toAt: at2('19:00') }]), 60); // marked as worked by an admin
+  assert.equal(after({ checkIn: at2('10:00'), checkOut: null, workMinutes: 570 }, [], [], at2('19:30')), 90); // still working
+  // Week, month and year of a profile: the same days, and the months of a year add up to the year.
+  const per = (p: string, d: string): Promise<any> => nj.months.period({}, p, d, day('2027-06-01'));
+  const wk = await per('week', '2027-03-24'), mo = await per('month', '2027-03-05'), yr = await per('year', '2027-07-01'), mar = (await nj.report('2027-03')).totals;
+  assert.deepEqual([wk.start, wk.end, wk.days.length, wk.joined, wk.totals.late, wk.totals.extra], ['2027-03-22', '2027-03-28', 7, null, 60, 60]);
+  assert.deepEqual(wk.days[1].sessions!.map((x: any) => [x.type, x.minutes]), [['NORMAL', 480], ['ADDITIONAL', 60]]); assert.equal(yr.days[81].sessions, undefined);
+  assert.deepEqual(mo.totals, mar); assert.equal(mo.joined, '2027-03-21'); assert.deepEqual([yr.days.length, yr.months.length], [365, 12]); assert.deepEqual(yr.months[2].totals, mar);
+  for (const k of ['late', 'lop', 'worked', 'extra', 'absent']) assert.equal(yr.months.reduce((t: number, x: any) => t + x.totals[k], 0), yr.totals[k]);
+  assert.deepEqual([(await per('week', '2027-01-01')).start, (await per('week', '2027-01-03')).end], ['2026-12-28', '2027-01-03']);
+  await assert.rejects(per('day', '2027-03-01')); await assert.rejects(per('week', 'x'));
 
   // A later shift change does not alter finished days.
   w.emp.shift.minWorkMinutes = 540; assert.deepEqual(nums(await w.on('2026-12-21')), [480, 0, 0, 0]); w.emp.shift.minWorkMinutes = 480;
@@ -125,6 +150,20 @@ const pure = (x: Omit<Partial<DayInput>, 'rec'> & { rec?: any }) => ledgerDay({ 
   assert.deepEqual(got('2026-12-23'), ['PRESENT', 240, 0, 0, 0]); assert.deepEqual(got('2026-12-24'), ['PRESENT', 240, 0, 240, 0.5]);
   assert.equal(off('2026-12-28').status, 'WFH'); assert.equal(off('2026-12-20').status, 'OFF'); // leave on a weekly off is no leave day
   assert.equal(m.totals.leaveDays, 3);
+  // Came to work on a full leave day: all day = Present, leave given back; half the day = half day, half given back;
+  // an hour only = the leave stays. Nothing is missing on such a day. Cancelled later = a normal day again.
+  const came = async (to: string, x: any = {}) => { const v = world({ leaves: [L('2026-12-21', x)] }); await v.work('2026-12-21', '11:00', to); const q = await v.on('2026-12-21'); return [q.status, v.recs[0].leaveUsed, q.late, q.remaining, q.lop, q.leaveDays]; };
+  assert.deepEqual(await came('19:00'), ['PRESENT', 0, 0, 0, 0, 0]);
+  assert.deepEqual(await came('16:00'), ['HALF_DAY', 0.5, 0, 0, 0, 0.5]);
+  assert.deepEqual(await came('12:00'), ['LEAVE', 1, 0, 0, 0, 1]);
+  assert.deepEqual(await came('16:00', { lop: true }), ['HALF_DAY', 0.5, 0, 0, 240, 0.5]); // unpaid leave: half of it stays unpaid
+  const back = world({ leaves: [L('2026-12-21')] }); await back.work('2026-12-21', '11:00', '16:00'); back.leaves.length = 0; await back.at(day('2026-12-23'), () => back.svc.applyLeave('e1', day('2026-12-21')));
+  assert.deepEqual([(await back.on('2026-12-21')).status, back.recs[0].leaveUsed, (await back.on('2026-12-21')).remaining], ['LATE', null, 180]);
+  // Leave for some hours: 10:00-12:00 off = 6 h needed and 12:00 is on time; 14:00-16:00 off in the middle = 6 h needed too.
+  const hours = (from: string, to: string) => L('2026-12-21', { half: 'HOURS', leaveFrom: from, leaveTo: to, weight: 0.25 });
+  w = world({ leaves: [hours('10:00', '12:00')] }); await w.work('2026-12-21', '12:00', '18:00'); d = await w.on('2026-12-21'); assert.deepEqual([d.status, d.scheduled, d.late, d.remaining, d.leaveDays], ['PRESENT', 360, 0, 0, 0.25]);
+  w = world({ leaves: [hours('14:00', '16:00')] }); await w.work('2026-12-21', '11:00', '18:00'); d = await w.on('2026-12-21'); assert.deepEqual([d.scheduled, d.late, d.extra], [360, 60, 60]);
+
   // Absent: a used leave is not loss of pay as well.
   assert.deepEqual([pure({ rec: { status: 'ABSENT', checkIn: null, checkOut: null, workMinutes: 0, leaveDeduct: 'LEAVE' } }).lop, pure({ rec: { status: 'ABSENT', checkIn: null, checkOut: null, workMinutes: 0, leaveDeduct: 'LOP' } }).lop], [0, 480]);
   // Policy off: shortage is shown, but is not loss of pay. A day an admin set to Present is excused.

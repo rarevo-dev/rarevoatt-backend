@@ -24,7 +24,7 @@ function setup(rec: any = {}) {
     attendanceEvent: { findUnique: async () => null, findFirst: async ({ where }: any) => [...sort()].reverse().find((e: any) => where.type?.in?.includes(e.type)) ?? null, findMany: async () => sort(), create: async ({ data }: any) => (r.events.push({ id: 'x' + r.events.length, ...data }), data) },
     attendanceRecord: { findUnique: async () => (sort(), { ...r, events: [...r.events] }), findUniqueOrThrow: async () => (sort(), r), update: async ({ data }: any) => Object.assign(r, data) },
   };
-  const svc = new AttendanceService(prisma, { emitAdmins() {}, toEmployee: async () => {}, toAdmins: async () => {} } as any, { setting: async (_: string, d: any) => d } as any);
+  const svc = new AttendanceService(prisma, { emitAdmins() {}, toEmployee: async () => {}, toAdmins: async () => {} } as any, { setting: async (k: string, d: any) => (k === 'shortDayLateFrom' ? '2999-01-01' : d) } as any); // the day itself, before midnight
   const go = async (hm: string, p: typeof IN) => { const real = Date.now; Date.now = () => +t(hm) + 1000; try { return (await svc.zone('e1', { at: t(hm), ...p, offline: true } as any)).action; } finally { Date.now = real; } };
   const checkOut = async (hm: string) => { r.events.push({ type: 'CHECK_OUT', at: t(hm), source: 'app' }); await svc.finalize('r1', t(hm)); };
   return { r, go, checkOut };

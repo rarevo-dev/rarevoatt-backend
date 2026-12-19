@@ -5,7 +5,14 @@ import { PrismaService } from '../common/prisma.service';
 import { Kind, Principal, User, employeeScope } from '../common/auth.guard';
 import { audit } from '../common/audit';
 import { LeaveService } from '../leave/leave.service';
-import { cleanRules, lateBalance, loadRules, overtimeOf } from '../attendance/rules';
+/** Joining date ("YYYY-MM-DD"): attendance, absence and leave count from this day. Kept as noon in India. */
+const joined = (b: any) => {
+  if (b?.joinedOn == null || b.joinedOn === '') return {};
+  const d = new Date(`${b.joinedOn}T12:00:00+05:30`);
+  if (!/^20\d{2}-\d{2}-\d{2}$/.test(b.joinedOn) || isNaN(+d) || +d > Date.now() + 366 * 864e5) throw new BadRequestException('Choose the joining date');
+  return { joinedAt: d };
+};
+import { cleanRules, lateBalance, leavePart, loadRules, overtimeOf } from '../attendance/rules';
 import { Prisma } from '@prisma/client';
 import { DevicesService } from '../devices/devices.service';
 
@@ -71,7 +78,7 @@ export class EmployeesController {
       brk += r.breakMinutes; extraBreak += r.extraBreakMinutes; exits += r.exitCount; exitMin += r.exitMinutes;
       const l = lateBalance(r, rules); late += l.late; lateMadeUp += l.madeUp; lateRemaining += l.remaining;
       if (r.wfh || r.status === 'WFH') wfh++; if (r.shortHours) short++;
-      if (r.status === 'ABSENT') { const w = r.leaveHalf ? 0.5 : 1; if (r.leaveDeduct === 'LEAVE') absentLeave += w; else absentLop += w; }
+      if (r.status === 'ABSENT') { const w = 1 - leavePart(r); if (r.leaveDeduct === 'LEAVE') absentLeave += w; else absentLop += w; }
     }
     const pick = (t: any) => month ? t.months[month - 1] : null;
     const leaveUsed = leave.types.reduce((a: number, t: any) => a + (month ? pick(t).used : t.used), 0);
@@ -109,7 +116,7 @@ export class EmployeesController {
     const e = await this.prisma.employee.create({
       data: {
         employeeCode, name: b.name, email: b.email, phone: b.phone, designation: b.designation,
-        departmentId: b.departmentId || null, officeId: b.officeId || null, shiftId: b.shiftId || null,
+        departmentId: b.departmentId || null, officeId: b.officeId || null, shiftId: b.shiftId || null, ...joined(b),
         credential: { create: { passwordHash: await bcrypt.hash(password, 12), mustChangePassword: true } },
       },
     });
@@ -189,10 +196,12 @@ export class EmployeesController {
 
   @Patch(':id')
   async update(@User() u: Principal, @Param('id') id: string, @Body() b: any) {
-    await this.get(u, id);
+    const old = await this.get(u, id);
     const allowed = ['name', 'email', 'phone', 'designation', 'departmentId', 'officeId', 'shiftId', 'active', 'photoUrl', 'anywhereAccess'];
-    const data = Object.fromEntries(Object.entries(b).filter(([k]) => allowed.includes(k)));
+    const data = { ...Object.fromEntries(Object.entries(b).filter(([k]) => allowed.includes(k))), ...joined(b) };
     const e = await this.prisma.employee.update({ where: { id }, data });
+    // Joining date moved later: absences the system wrote for the days before it were never absences.
+    if ((data as any).joinedAt && +e.joinedAt > +old.joinedAt) await this.prisma.attendanceRecord.deleteMany({ where: { employeeId: id, date: { lt: new Date(b.joinedOn + 'T00:00:00Z') }, status: 'ABSENT', checkIn: null, workMinutes: 0, statusOverride: null, adminCreated: false } });
     if (b.active === false) await this.devices.logoutAll(id, 'ADMIN_LOGOUT', { note: 'Employee deactivated', byAdminId: u.id });
     await audit(this.prisma, u, 'employee.update', id, data);
     return e;

@@ -12,7 +12,7 @@ const at = (m: number) => ({ latitude: 17.4 + (100 + m) / 111320, longitude: 78.
 const IN = { latitude: 17.4, longitude: 78.4 }, FAR = at(1000), NEAR = at(60);
 const SHIFT = { startTime: '10:00', endTime: '18:00', graceMinutes: 10, lateAfterMinutes: 10, breakMinutes: 60, breakPaid: true, maxExitMinutes: 30, maxExitsPerDay: null, exitDelayMinutes: 15, minWorkMinutes: 480, halfDayMinutes: 240, overtimeAfterMin: 540, weeklyOffDays: [], verifyMethod: 'EITHER', autoArrivalTime: true };
 
-function setup(o: { rec?: any; shift?: any; detection?: any; visits?: [string, string][]; settings?: any; wifi?: boolean; half?: string } = {}) {
+function setup(o: { rec?: any; shift?: any; detection?: any; visits?: [string, string][]; settings?: any; wifi?: boolean; half?: string; leave?: boolean } = {}) {
   const date = new Date(DAY + 'T00:00:00Z'), shift = { ...SHIFT, ...o.shift };
   const office = { id: 'o1', name: 'Office', timezone: 'Asia/Kolkata', detection: o.detection, geofence: { ...IN, radiusM: 100 } };
   const e: any = { id: 'e1', name: 'A', employeeCode: 'E1', active: true, officeId: 'o1', office, shift, attendanceRules: null };
@@ -29,7 +29,7 @@ function setup(o: { rec?: any; shift?: any; detection?: any; visits?: [string, s
   const prisma: any = {
     employee: { findUnique: async () => e, findUniqueOrThrow: async () => e },
     setting: { findMany: async () => Object.entries(o.settings || {}).map(([key, value]) => ({ key, value })), findUnique: async () => null },
-    attendanceAdjustment: none, leaveRequest: { findFirst: async ({ where }: any) => (o.half && where.half?.not === null ? { half: o.half } : null), findMany: async () => [] }, holiday: none, deviceRegistration: { count: async () => 1 },
+    attendanceAdjustment: none, leaveRequest: { findFirst: async ({ where }: any) => (o.leave && where.half === null ? { id: 'l1', half: null, lopDates: [] } : o.half && where.half?.not === null ? { half: o.half } : null), findMany: async () => [] }, holiday: none, deviceRegistration: { count: async () => 1 },
     officeWifi: { findMany: async () => (o.wifi ? [{ bssid: 'aa:bb:cc:dd:ee:ff', publicIp: null }] : []) },
     clientVisit: { findMany: async () => visits, findFirst: async ({ where }: any) => visits.find(v => v.fromAt <= where.fromAt.lte && v.toAt >= where.toAt.gte) ?? null },
     notification: { count: async ({ where }: any) => S.notes.filter((n: any) => n.type === where.type).length, findMany: async ({ where }: any) => S.notes.filter((n: any) => n.type === where.type).reverse() },
@@ -115,6 +115,18 @@ const kinds = (x: any) => x.S.flags.map((f: any) => f.kind).sort();
   x = setup(); await x.go('17:00', FAR); await x.svc.autoClose(t('18:00')); assert.equal(+x.S.r.checkOut, +t('17:00')); assert.equal(x.S.r.workMinutes, 420);
   assert.equal(await x.go('19:00', IN), 'extra_start'); assert.ok(x.S.sent.includes('verify_return')); assert.equal(await x.go('20:00', FAR), 'extra_end');
   assert.deepEqual(await x.sessions(t('21:00')), [['NORMAL', 420, 'CLOSED'], ['ADDITIONAL', 60, 'CLOSED']]); assert.equal(x.S.r.workMinutes, 480);
+  // Arrived in the middle of the day (14:00) and verified once: late and short are counted; after that everything is automatic.
+  // Left at 17:00, seen at the office at 18:30 (after the shift): checked in by itself; left at 20:00: checked out by itself.
+  x = setup({ rec: null }); x.S.p = { id: 'p1', employeeId: 'e1', date: new Date(DAY + 'T00:00:00Z'), stage: 'ARRIVED', arrivedAt: t('14:00'), distanceM: 20, employee: (await (x.svc as any).prisma.employee.findUnique()) };
+  await x.svc.punch('e1', { type: 'CHECK_IN', method: 'biometric', at: t('14:05'), ...IN } as any); assert.equal(x.S.r.lateMinutes, 240);
+  assert.equal(await x.go('17:00', FAR), 'break_start'); await x.svc.autoClose(t('18:05')); assert.equal(x.S.r.workMinutes, 180);
+  assert.equal(await x.go('18:30', IN), 'extra_start'); assert.equal(await x.go('20:00', FAR), 'extra_end'); assert.equal(x.S.r.workMinutes, 270);
+  const dn: any = await x.svc.dayNumbers(x.S.r, t('21:00')); assert.deepEqual([dn.inShift, dn.afterShift, dn.targetMinutes - dn.workMinutes], [180, 90, 210]);
+  // Nobody is checked in after the shift without having verified that day.
+  x = setup({ rec: null }); assert.equal(await x.go('18:30', IN), 'presence'); assert.equal(x.S.r, null);
+  // Back after checking out, with automatic return switched off: asked to check in, once. Never asked while still at the desk.
+  x = setup({ detection: { autoReturn: false } }); x.S.r.checkOut = t('13:00'); assert.equal(await x.go('13:05', IN), 'none'); assert.ok(!x.S.sent.includes('verify_checkin'));
+  await x.go('13:20', FAR); assert.equal(await x.go('14:00', IN), 'ask_check_in'); assert.equal(x.S.sent.filter((s: string) => s === 'verify_checkin').length, 1);
   // 23 (E): phone off since noon: closed at the shift end and flagged, the leaving time is not made up.
   x = setup(); await x.go('12:00', IN); await x.svc.autoClose(t('18:15')); assert.equal(+x.S.r.checkOut, +t('18:00')); assert.deepEqual(kinds(x), ['NO_LOCATION_AT_END']);
 
@@ -139,6 +151,12 @@ const kinds = (x: any) => x.S.flags.map((f: any) => f.kind).sort();
   }
   await assert.rejects(x.svc.punch('e1', { type: 'CHECK_IN', method: 'biometric', at: t('11:00'), ...IN } as any), /Already checked in/);
   x = await morning('10:00'); await assert.rejects(x.svc.punch('e1', { type: 'CHECK_IN', at: t('10:20'), ...IN } as any), /Confirm with fingerprint/); assert.equal(x.S.r, null);
+  // On leave but at the office: asked to check in (nothing for the admin to check); checking in works and the leave is given back.
+  x = setup({ rec: null, leave: true }); x.S.p = { id: 'p1', employeeId: 'e1', date: new Date(DAY + 'T00:00:00Z'), stage: 'ARRIVED', arrivedAt: t('10:00'), distanceM: 20, employee: (await (x.svc as any).prisma.employee.findUnique()) };
+  for (const h of ['10:10', '11:30']) { x.S.now = t(h); await x.svc.autoCheckIns(t(h)); }
+  assert.equal(x.S.r, null); assert.equal(x.S.sent.filter((s: string) => s === 'verify_checkin').length, 2); assert.deepEqual(kinds(x), []);
+  await x.svc.punch('e1', { type: 'CHECK_IN', method: 'biometric', at: t('10:05'), ...IN } as any); assert.equal(await x.go('18:00', FAR), 'checked_out');
+  assert.deepEqual([x.S.r.status, x.S.r.leaveUsed], ['PRESENT', 0]);
   // The old way can be switched back on.
   x = await morning('10:00', { mustVerifyCheckIn: false }); await x.svc.autoCheckIns(t('10:05')); assert.equal(x.S.r.verifyStatus, 'UNVERIFIED');
 
@@ -159,6 +177,34 @@ const kinds = (x: any) => x.S.flags.map((f: any) => f.kind).sort();
   // Less than half of those hours is still a half day.
   x = await half('SECOND', '10:00'); await x.go('11:30', FAR); await x.svc.autoClose(t('18:15')); assert.equal(x.S.r.status, 'HALF_DAY');
 
+  // Checked out by button during the shift, then back: check in again (fingerprint), not extra hours. An older app that
+  // sends "additional hours" gets the same. The hour out is not work. After the shift end it is additional time.
+  const at2 = async (m: any, hm: string, type: string, more: any = {}) => { const R = Date.now; Date.now = () => +t(hm) + 1000; try { return await m.svc.punch('e1', { type, method: 'biometric', at: t(hm), ...IN, ...more }); } finally { Date.now = R; } };
+  for (const type of ['CHECK_IN', 'EXTRA_IN']) {
+    x = setup(); await at2(x, '13:00', 'CHECK_OUT'); assert.equal(+x.S.r.checkOut, +t('13:00'));
+    await assert.rejects(at2(x, '14:00', type, { method: undefined }), /Confirm with fingerprint/);
+    const again: any = await at2(x, '14:00', type); assert.equal(again.again, true); assert.equal(x.S.r.checkOut, null); assert.equal(x.S.r.status, 'WORKING'); assert.equal(+x.S.r.checkIn, +t('10:00'));
+    assert.ok(!x.S.r.events.some((v: any) => v.type === 'EXTRA_IN'));
+    await at2(x, '18:00', 'CHECK_OUT'); assert.equal(x.S.r.workMinutes, 420);
+    assert.deepEqual(await x.sessions(t('20:00')), [['NORMAL', 180, 'CLOSED'], ['NORMAL', 240, 'CLOSED']]);
+    await at2(x, '19:00', 'EXTRA_IN'); await at2(x, '20:00', 'EXTRA_OUT'); assert.equal(x.S.r.workMinutes, 480); assert.equal(x.S.r.status, 'PRESENT'); // the evening hour fills the day
+  }
+  await assert.rejects(at2(x, '20:30', 'CHECK_IN'), /Already checked in/);
+  // At most two check-ins a day: the third is refused by button, and an automatic return is not counted but shown to the admin.
+  x = setup({ settings: { maxCheckInsPerDay: 2 } }); await x.go('11:00', FAR); assert.equal(await x.go('12:00', IN), 'break_end');
+  await x.go('13:00', FAR); assert.equal(await x.go('13:05', IN), 'break_end'); // a short step out is no new check-in
+  await x.go('14:00', FAR); assert.equal(await x.go('15:00', IN), 'limit'); assert.deepEqual(kinds(x), ['CHECKIN_LIMIT']);
+  x = setup({ settings: { maxCheckInsPerDay: 1 } }); await at2(x, '13:00', 'CHECK_OUT'); await assert.rejects(at2(x, '14:00', 'CHECK_IN'), /1 time a day/);
+  assert.equal(await x.go('13:10', FAR), 'none'); assert.equal(await x.go('19:00', IN), 'extra_start'); // after the shift: additional time, no limit
+
+  // Joining date tomorrow: not absent in the evening. Joined: absent as usual.
+  for (const [joined, rec] of [[t('12:00', 1), false], [t('12:00'), true]] as [Date, boolean][]) {
+    x = setup({ rec: null }); const pr = (x.svc as any).prisma, emp = { ...(await pr.employee.findUnique()), joinedAt: joined }, made: any[] = [], R = Date;
+    pr.employee.findMany = async () => [emp]; pr.attendanceRecord.create = async ({ data }: any) => made.push(data); (x.svc as any).leave.absenceDeduct = async () => 'LOP'; (x.svc as any).autoClose = (x.svc as any).locationGaps = async () => 0;
+    (global as any).Date = class extends R { constructor(...a: any[]) { a.length ? super(...(a as [any])) : super(+t('19:30')); } static now() { return +t('19:30'); } };
+    try { await x.svc.sweep(); } finally { (global as any).Date = R; }
+    assert.equal(made.length, rec ? 1 : 0);
+  }
   // 20: night shift 22:00-06:00. After midnight it is still the same day; leaving at 06:10 closes it.
   const night = { startTime: '22:00', endTime: '06:00' };
   assert.equal(workDay(t('02:00', 1), 'Asia/Kolkata', night).date, DAY); assert.equal(workDay(t('21:00', 1), 'Asia/Kolkata', night).date, t('21:00', 1).toISOString().slice(0, 10)); assert.equal(workDay(t('02:00'), 'Asia/Kolkata', SHIFT).date, DAY);

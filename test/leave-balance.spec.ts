@@ -113,7 +113,7 @@ assert.deepEqual(cleanPolicy({ yearly: -2, monthly: 'x' }), {});
   const at = (d: string) => new Date(d + 'T00:00:00Z');
   const svc = (policy: any, leaves: string[] = [], adjustments: any[] = []) => new LeaveService({
     setting: { findUnique: async () => null, findMany: async () => [] }, holiday: { findMany: async () => [] },
-    employee: { findUnique: async () => ({ leavePolicy: null, leavePolicyRef: { id: 'p', name: 'Company policy', ...DEFAULT_POLICY, ...policy }, shift: { weeklyOffDays: [] }, attendanceRules: null }) },
+    employee: { findUnique: async () => ({ leavePolicy: null, joinedAt: policy.joinedAt, leavePolicyRef: { id: 'p', name: 'Company policy', ...DEFAULT_POLICY, ...policy }, shift: { weeklyOffDays: [] }, attendanceRules: null }) },
     attendanceRecord: { findMany: async () => [] },
     leaveAdjustment: { findMany: async ({ where }: any) => adjustments.filter(a => a.year === where.year) },
     leaveRequest: { count: async () => 0, findMany: async ({ where }: any) => leaves.map(x => x.split('/')).filter(([d]) => at(d) >= where.toDate.gte && at(d) <= where.fromDate.lte).map(([d, half]) => ({ id: d, kind: 'LEAVE', status: 'APPROVED', half: half ?? null, dates: [at(d)], fromDate: at(d), toDate: at(d), lopDates: [], paidDays: 1 })) },
@@ -130,6 +130,14 @@ assert.deepEqual(cleanPolicy({ yearly: -2, monthly: 'x' }), {});
   assert.equal((await jan(svc({}, ['2026-12-21/FIRST']))).carriedIn, 0.67);
   const hq = await svc({}).split('e1', ['2026-12-21', '2026-12-22', '2026-12-23'], undefined, 0.5);
   assert.deepEqual([hq.paid.length, hq.lop.length], [2, 1]);
+  // Joined on 21 March 2027: leave builds up from March, nothing before; joined before the company started: no change.
+  const nj = D(await svc({ joinedAt: new Date('2027-03-21T06:30:00Z') }).balance('e1', 2027)); assert.deepEqual([nj[1].accrued, nj[2].accrued, nj[2].carriedIn], [0, 1.17, 0]);
+  assert.equal((await jan(svc({ joinedAt: new Date('2024-01-01') }))).carriedIn, 1.17);
+  // Different parts in one request: a full day and an hour of eight (0.125) fit into 1.17; another half day does not.
+  const mix: Record<string, number> = { '2026-12-21': 1, '2026-12-22': 0.125, '2026-12-23': 0.5 }, mq = await svc({}).split('e1', Object.keys(mix), undefined, d => mix[d]);
+  assert.deepEqual([mq.paid, mq.lop], [['2026-12-21', '2026-12-22'], ['2026-12-23']]);
+  // More used than there is: the balance goes below zero, the usable days stay at 0.
+  const neg = yearTotals(raw(DEFAULT_POLICY, 12, used({ 12: 4 })), 12); assert.deepEqual([neg.balance, neg.remainingYear], [-2.83, 0]);
   // Four days taken with 1.17 built up: nothing moves, and the new year does not start below zero.
   assert.equal((await jan(svc({}, [], [{ year: 2026, month: 12, kind: 'TAKEN', days: 4 }]))).carriedIn, 0);
   // Carry forward off: nothing moves. Carry limit 1: only 1 moves.

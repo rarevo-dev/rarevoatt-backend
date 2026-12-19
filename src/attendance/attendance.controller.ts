@@ -6,11 +6,11 @@ import { EventType } from '@prisma/client';
 import { PrismaService } from '../common/prisma.service';
 import { Kind, Principal, User, employeeScope } from '../common/auth.guard';
 import { AttendanceService, PresenceStage, UPLOAD_DIR, deviceTime } from './attendance.service';
-import { companyRules, forDay, lateBalance, loadRules, overtimeOf, resolveRules } from './rules';
+import { companyRules, forDay, lateBalance, loadRules, overtimeOf, resolveRules, afterShiftOf, leaveTime } from './rules';
 import { resolveDetection } from './detection';
 import { calendarLeaves } from '../leave/leave.service';
 import { WebAuthnService } from '../web/web.controller';
-import { dateOnly, localParts, workDay } from '../common/time';
+import { dateOnly, localParts, shiftTimes, workDay, zonedTime } from '../common/time';
 import { audit } from '../common/audit';
 import { zoneForApp } from '../common/zone';
 import { Request } from 'express';
@@ -120,7 +120,11 @@ export class MyAttendanceController {
     const sessions = record ? await this.svc.sessions(record, e.shift, tz) : [];
     const returnToConfirm = record?.events.filter(x => x.verify === 'UNVERIFIED' && (x.type === 'BREAK_END' || x.type === 'EXTRA_IN')).at(-1)?.at ?? null;
     const overtime = record ? overtimeOf(record, rules) : null;
-    return { date: date.toISOString().slice(0, 10), sessions, returnToConfirm, overtime, detection: resolveDetection(e.office?.detection, e.shift?.detection), record, presence, day, rules, anywhere: e.anywhereAccess, wfhToday: !!wfhReq && rules.wfhRequiresCheckIn, serverTime: new Date(), office: e.office && { id: e.office.id, name: e.office.name, timezone: tz, ...(zoneForApp(e.office.geofence) || {}) }, shift: e.shift };
+    // Checked out before the shift end: check in again (up to the admin's limit). Additional hours only start after it.
+    const l = workDay(new Date(), tz, e.shift), shiftOver = l.minutes >= shiftTimes(e.shift).end, checkInsMax = await this.svc.maxCheckIns(), checkInsUsed = record?.checkIn ? this.svc.checkIns(record.events, e.shift) : 0;
+    const checkInAgain = !!record?.checkOut && !shiftOver && (checkInsMax == null || checkInsUsed < checkInsMax);
+    const onLeave = !record?.checkIn && !!(await this.svc.fullLeave(u.id, date)); // on leave today: checking in gives it back
+    return { onLeave, shiftOver, checkInsMax, checkInsUsed, checkInAgain, date: date.toISOString().slice(0, 10), sessions, returnToConfirm, overtime, detection: resolveDetection(e.office?.detection, e.shift?.detection), record, presence, day, rules, anywhere: e.anywhereAccess, wfhToday: !!wfhReq && rules.wfhRequiresCheckIn, serverTime: new Date(), office: e.office && { id: e.office.id, name: e.office.name, timezone: tz, ...(zoneForApp(e.office.geofence) || {}) }, shift: e.shift };
   }
 
   @Get('calendar')
@@ -134,6 +138,10 @@ export class MyAttendanceController {
     if (!/^20\d{2}-(0[1-9]|1[0-2])$/.test(month || '')) throw new BadRequestException('Choose the month');
     return (await this.months.report({ id: u.id }, month))[0] ?? null;
   }
+
+  /** The employee's own week, month or year in hours: late, loss of pay, extra, day by day. */
+  @Get('period')
+  periodHours(@User() u: Principal, @Query('period') period: string, @Query('date') date?: string) { return this.months.period({ id: u.id }, period, date); }
 
   @Get('hours')
   hours(@User() u: Principal, @Query('period') period: string, @Query('date') date?: string) { return hoursFor(this.prisma, u.id, period, date); }
@@ -155,8 +163,10 @@ export async function calendarFor(prisma: PrismaService, employeeId: string, mon
     loadRules(prisma, employeeId),
   ]);
   const [visits, emp] = svc ? await Promise.all([prisma.clientVisit.findMany({ where: { employeeId, date: { gte: from, lte: to }, status: 'APPROVED' } }), prisma.employee.findUnique({ where: { id: employeeId }, include: { shift: true, office: true } })]) : [[], null];
+  const tz = emp?.office?.timezone || 'Asia/Kolkata';
+  const after = (r: (typeof records)[number]) => afterShiftOf(r, r.events, visits.filter(v => +v.date === +r.date), r.adjustments ?? [], rules, zonedTime(r.date.toISOString().slice(0, 10), shiftTimes(emp?.shift).end, tz));
   const parts = (r: (typeof records)[number]) => svc?.partsOf(r, visits.filter(v => +v.date === +r.date), emp?.shift, emp?.office?.timezone || 'Asia/Kolkata', rules.minWorkMinutes) ?? [];
-  return { month: `${y}-${String(m).padStart(2, '0')}`, records: records.map(r => { const l = lateBalance(r, rules); return { ...r, lateMadeUp: l.madeUp, lateRemaining: l.remaining, overMinutes: overtimeOf(r, rules).counted, overtime: overtimeOf(r, rules), parts: parts(r) }; }), holidays, leaves: calendarLeaves(leaves, from, to), events };
+  return { month: `${y}-${String(m).padStart(2, '0')}`, records: records.map(r => { const l = lateBalance(r, rules); return { ...r, lateMadeUp: l.madeUp, lateRemaining: l.remaining, overMinutes: overtimeOf(r, rules).counted, overtime: overtimeOf(r, rules), parts: parts(r), afterShift: after(r) }; }), holidays, leaves: calendarLeaves(leaves, from, to).map(l => ({ ...l, time: leaveTime(l as any, emp?.shift) })), events };
 }
 
 
@@ -172,7 +182,7 @@ export async function hoursFor(prisma: PrismaService, employeeId: string, period
   else if (p === 'week') { from = new Date(+ref - ((ref.getUTCDay() + 6) % 7) * 864e5); to = new Date(+from + 6 * 864e5); }
   else if (p === 'month') { from = new Date(Date.UTC(ref.getUTCFullYear(), ref.getUTCMonth(), 1)); to = new Date(Date.UTC(ref.getUTCFullYear(), ref.getUTCMonth() + 1, 0)); }
   else { from = new Date(Date.UTC(ref.getUTCFullYear(), 0, 1)); to = new Date(Date.UTC(ref.getUTCFullYear(), 11, 31)); }
-  const recs = await prisma.attendanceRecord.findMany({ where: { employeeId, date: { gte: from, lte: to } }, orderBy: { date: 'asc' }, select: { date: true, checkIn: true, checkOut: true, workMinutes: true, breakMinutes: true, lateMinutes: true, status: true, leaveHalf: true, needMinutes: true, overtimeStatus: true, overtimeDecidedMin: true } });
+  const recs = await prisma.attendanceRecord.findMany({ where: { employeeId, date: { gte: from, lte: to } }, orderBy: { date: 'asc' }, select: { date: true, checkIn: true, checkOut: true, workMinutes: true, breakMinutes: true, lateMinutes: true, status: true, leaveHalf: true, leaveWeight: true, needMinutes: true, overtimeStatus: true, overtimeDecidedMin: true } });
   const { rules } = await loadRules(prisma, employeeId);
   const now = Date.now();
   const office = (r: any) => (r.checkIn ? Math.max(0, Math.round(((r.checkOut ? +r.checkOut : now) - +r.checkIn) / 6e4)) : 0);
@@ -202,7 +212,7 @@ export async function lateMonthFor(prisma: PrismaService, where: any, month: str
     prisma.employee.findMany({
       where: { active: true, ...where }, orderBy: { name: 'asc' },
       select: { id: true, name: true, employeeCode: true, attendanceRules: true, shift: true,
-        records: { where: { date: { gte: from, lte: to }, lateMinutes: { gt: 0 } }, orderBy: { date: 'asc' }, select: { date: true, status: true, checkIn: true, checkOut: true, workMinutes: true, lateMinutes: true, leaveHalf: true, needMinutes: true } } },
+        records: { where: { date: { gte: from, lte: to }, lateMinutes: { gt: 0 } }, orderBy: { date: 'asc' }, select: { date: true, status: true, checkIn: true, checkOut: true, workMinutes: true, lateMinutes: true, leaveHalf: true, leaveWeight: true, needMinutes: true } } },
     }),
     companyRules(prisma),
   ]);
@@ -254,7 +264,7 @@ export class AttendanceController {
       this.prisma.employee.findMany({
         where: { active: true, ...employeeScope(u), departmentId: departmentId || undefined },
         select: { id: true, name: true, employeeCode: true, photoUrl: true, joinedAt: true, department: { select: { name: true } }, shift: true, attendanceRules: true,
-          records: { where: { date: { gte: from, lte: to } }, select: { date: true, status: true, checkIn: true, checkOut: true, workMinutes: true, lateMinutes: true, wfh: true, leaveDeduct: true, extraMinutes: true, leaveHalf: true, needMinutes: true, overtimeStatus: true, overtimeDecidedMin: true } } },
+          records: { where: { date: { gte: from, lte: to } }, select: { date: true, status: true, checkIn: true, checkOut: true, workMinutes: true, lateMinutes: true, wfh: true, leaveDeduct: true, extraMinutes: true, leaveHalf: true, leaveWeight: true, needMinutes: true, overtimeStatus: true, overtimeDecidedMin: true } } },
         orderBy: { name: 'asc' },
       }),
       this.prisma.holiday.findMany({ where: { date: { gte: from, lte: to } }, select: { date: true, name: true } }),

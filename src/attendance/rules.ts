@@ -1,5 +1,6 @@
 import { PrismaClient } from '@prisma/client';
 import { lateSettled } from '../common/late.interceptor';
+import { hm, shiftTimes } from '../common/time';
 
 /**
  * Attendance rules for one employee: the shift's values, then company settings, then the employee's own overrides
@@ -68,7 +69,7 @@ export async function loadRules(prisma: Pick<PrismaClient, 'employee' | 'setting
  * Late time of a finished day: how much was made up by staying on (worked hours reaching the full day) and how much
  * is still missing. Nothing for a day that became a full Present day (not late any more), one still open, or one that is no longer a working day (absent, leave, holiday).
  */
-export function lateBalance(r: { leaveHalf?: string | null; needMinutes?: number | null; lateMinutes: number; workMinutes: number; status: string; checkIn: Date | null; checkOut: Date | null }, rules: Pick<Rules, 'minWorkMinutes' | 'lateCoverEvening'>) {
+export function lateBalance(r: { leaveHalf?: string | null; leaveWeight?: number | null; needMinutes?: number | null; lateMinutes: number; workMinutes: number; status: string; checkIn: Date | null; checkOut: Date | null }, rules: Pick<Rules, 'minWorkMinutes' | 'lateCoverEvening'>) {
   if (!(r.lateMinutes > 0) || !r.checkIn || !r.checkOut || lateSettled(r) || !['LATE', 'HALF_DAY'].includes(r.status)) return { late: 0, madeUp: 0, remaining: 0 };
   const remaining = rules.lateCoverEvening ? Math.min(r.lateMinutes, Math.max(0, forDay(rules, r).minWorkMinutes - r.workMinutes)) : r.lateMinutes;
   return { late: r.lateMinutes, madeUp: r.lateMinutes - remaining, remaining };
@@ -82,7 +83,7 @@ export const overFullDay = (workMinutes: number, rules: Pick<DayRules, 'minWorkM
  * waits for the admin unless it is only a few minutes (overtimeMinMinutes). Time that fills the full day is never in
  * here: it always counts. Decided, then more was worked: the admin is asked again.
  */
-export function overtimeOf(r: { leaveHalf?: string | null; needMinutes?: number | null; date: Date; checkOut: Date | null; workMinutes: number; overtimeStatus?: string | null; overtimeDecidedMin?: number | null }, rules: Pick<Rules, 'minWorkMinutes' | 'overtimeApproval' | 'overtimeApprovalFrom' | 'overtimeMinMinutes'>) {
+export function overtimeOf(r: { leaveHalf?: string | null; leaveWeight?: number | null; needMinutes?: number | null; date: Date; checkOut: Date | null; workMinutes: number; overtimeStatus?: string | null; overtimeDecidedMin?: number | null }, rules: Pick<Rules, 'minWorkMinutes' | 'overtimeApproval' | 'overtimeApprovalFrom' | 'overtimeMinMinutes'>) {
   const minutes = overFullDay(r.workMinutes, forDay(rules, r));
   if (!minutes || !rules.overtimeApproval || minutes < rules.overtimeMinMinutes || r.date.toISOString().slice(0, 10) < rules.overtimeApprovalFrom) return { minutes, counted: minutes, status: null };
   const decided = r.overtimeStatus && minutes <= (r.overtimeDecidedMin ?? 0) + 5;
@@ -90,20 +91,41 @@ export function overtimeOf(r: { leaveHalf?: string | null; needMinutes?: number 
   return { minutes, counted: status === 'APPROVED' ? minutes : 0, status };
 }
 
+/** Part of a day on approved leave: 0 = none, 0.5 = half, 0.25 = two of eight hours. */
+export const leavePart = (r: { leaveHalf?: string | null; leaveWeight?: number | null }) => (r.leaveHalf ? r.leaveWeight ?? 0.5 : 0);
+
 /**
  * The rules of one day: the hours it needed (kept with a finished day; 0 on a weekly off or holiday), or half the hours
  * with an approved half-day leave. The half-day limit shrinks with it.
  */
-export function forDay<T extends Pick<DayRules, 'minWorkMinutes'> & Partial<DayRules>>(rules: T, r: { leaveHalf?: string | null; needMinutes?: number | null }): T {
-  const need = r.needMinutes ?? (r.leaveHalf ? Math.round(rules.minWorkMinutes / 2) : rules.minWorkMinutes);
+export function forDay<T extends Pick<DayRules, 'minWorkMinutes'> & Partial<DayRules>>(rules: T, r: { leaveHalf?: string | null; leaveWeight?: number | null; needMinutes?: number | null }): T {
+  const need = r.needMinutes ?? Math.round(rules.minWorkMinutes * (1 - leavePart(r)));
   if (need === rules.minWorkMinutes) return rules;
   return { ...rules, minWorkMinutes: need, ...(rules.halfDayMinutes != null ? { halfDayMinutes: Math.round((rules.halfDayMinutes * need) / (rules.minWorkMinutes || 1)) } : {}) };
 }
 
-/** Shift start and end (minutes) someone has to work, without the half they are on leave. */
-export function workingSpan(t: { start: number; end: number }, leaveHalf?: string | null) {
+/** When the leave of a part of the day is (minutes), or null. */
+export function leaveSpan(t: { start: number; end: number }, r?: { leaveHalf?: string | null; leaveFrom?: string | null; leaveTo?: string | null } | null) {
   const mid = Math.round((t.start + t.end) / 2);
-  return leaveHalf === 'FIRST' ? { start: mid, end: t.end } : leaveHalf === 'SECOND' ? { start: t.start, end: mid } : t;
+  if (r?.leaveHalf === 'FIRST') return { start: t.start, end: mid };
+  if (r?.leaveHalf === 'SECOND') return { start: mid, end: t.end };
+  if (r?.leaveHalf !== 'HOURS' || !r.leaveFrom || !r.leaveTo) return null;
+  const at = (x: string) => (hm(x) < t.start && t.end > 1440 ? hm(x) + 1440 : hm(x)); // night shift: after midnight
+  return { start: at(r.leaveFrom), end: at(r.leaveTo) };
+}
+
+/** From when to when one day of a leave is, in the employee's shift, and how many hours: { from: "14:00", to: "18:00", minutes: 240 }. */
+export function leaveTime(r: { half?: string | null; leaveFrom?: string | null; leaveTo?: string | null }, shift?: { startTime: string; endTime: string; minWorkMinutes?: number } | null) {
+  const t = shiftTimes(shift), s = r.half ? leaveSpan(t, { leaveHalf: r.half, leaveFrom: r.leaveFrom, leaveTo: r.leaveTo }) : t;
+  if (!s) return null;
+  const f = (m: number) => `${String(Math.floor(m / 60) % 24).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+  return { from: f(s.start), to: f(s.end), minutes: r.half ? (s.end - s.start + 1440) % 1440 : shift?.minWorkMinutes ?? s.end - s.start };
+}
+
+/** Shift start and end (minutes) someone has to work, without leave at its beginning or end. */
+export function workingSpan(t: { start: number; end: number }, r?: Parameters<typeof leaveSpan>[1]) {
+  const l = leaveSpan(t, r);
+  return { start: l && l.start <= t.start ? Math.max(t.start, l.end) : t.start, end: l && l.end >= t.end ? Math.min(t.end, l.start) : t.end };
 }
 
 export interface DayEvent { type: string; at: Date; source?: string | null; method?: string | null }
@@ -187,3 +209,20 @@ export function computeDay(events: DayEvent[], checkIn: Date | null, end: Date |
   };
 }
 export type DayNumbers = ReturnType<typeof computeDay>;
+
+/**
+ * How many of a day's worked minutes were after the shift end; the rest were in the shift, so both always add up to the
+ * worked time. The day is counted again as if it stopped at the shift end (same breaks, trips and visits).
+ * A weekly off or holiday has no shift: all of it is outside the shift.
+ */
+export function afterShiftOf(r: { checkIn: Date | null; checkOut: Date | null; workMinutes: number; needMinutes?: number | null }, events: DayEvent[], visits: { fromAt: Date; toAt: Date }[], manual: { fromAt: Date; toAt: Date }[], rules: DayRules, shiftEnd: Date, now?: Date) {
+  if (!(r.workMinutes > 0)) return 0;
+  if (r.needMinutes === 0) return r.workMinutes;
+  const end = r.checkOut || now || null, cut = (d: Date) => (+d > +shiftEnd ? shiftEnd : d);
+  const last = Math.max(+(end || 0), ...events.filter(e => e.type.startsWith('EXTRA')).map(e => +(e.type === 'EXTRA_IN' && now ? now : e.at)), ...manual.map(m => +m.toAt));
+  if (last <= +shiftEnd + 60e3) return 0;
+  const evs = events.filter(e => e.type !== 'EXTRA_IN' || +e.at < +shiftEnd).map(e => (e.type === 'EXTRA_OUT' ? { ...e, at: cut(e.at) } : e));
+  const started = r.checkIn && end && +r.checkIn < +shiftEnd, man = manual.filter(m => +m.fromAt < +shiftEnd).map(m => ({ fromAt: m.fromAt, toAt: cut(m.toAt) }));
+  const inShift = computeDay(evs, started ? r.checkIn : null, started ? cut(end!) : null, visits, rules, man, shiftEnd).workMinutes;
+  return Math.min(r.workMinutes, Math.max(0, r.workMinutes - inShift));
+}
