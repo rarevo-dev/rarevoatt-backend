@@ -417,8 +417,8 @@ export class AttendanceController {
     // When the phone reached / left the office area that day (before check-in), shown as a placeholder.
     const presence = await this.prisma.presence.findUnique({ where: { employeeId_date: { employeeId: id, date: dateOnly(date) } }, select: { stage: true, arrivedAt: true, leftAt: true } });
     const tz = e.office?.timezone || 'Asia/Kolkata', { rules } = await loadRules(this.prisma, id);
-    const visits = await this.prisma.clientVisit.findMany({ where: { employeeId: id, date: dateOnly(date), status: 'APPROVED' }, select: { fromAt: true, toAt: true, client: true } });
-    const parts = record?.checkIn ? this.svc.partsOf(record, visits, e.shift, tz, rules.minWorkMinutes) : !record || record.status === 'WORKING' ? await this.svc.notHereYet(id, date) : [];
+    const visits = await this.prisma.clientVisit.findMany({ where: { employeeId: id, date: dateOnly(date), status: { in: ['APPROVED', 'PENDING'] } }, orderBy: { fromAt: 'asc' }, select: { id: true, fromAt: true, toAt: true, client: true, status: true } });
+    const parts = record?.checkIn ? this.svc.partsOf(record, visits.filter(v => v.status === 'APPROVED'), e.shift, tz, rules.minWorkMinutes) : !record || record.status === 'WORKING' ? await this.svc.notHereYet(id, date) : [];
     return { date, parts, visits, record, presence, day: record ? await this.svc.dayNumbers(record) : null, sessions: record ? await this.svc.sessions(record, e.shift, e.office?.timezone || 'Asia/Kolkata') : [], shift: e.shift, timezone: e.office?.timezone || 'Asia/Kolkata' };
   }
 
