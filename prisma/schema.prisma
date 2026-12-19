@@ -134,6 +134,7 @@ model Employee {
   deviceEvents     DeviceEvent[]
   deviceRequests   DeviceRequest[]
   visits           ClientVisit[]
+  corrections      TimeCorrection[]
   /// Per-employee leave policy override; a missing key uses the global policy (Setting "leavePolicy").
   /// { yearly?: number, monthly?: number | null, monthlyLimit?: number | null, carryForward?: boolean }
   leavePolicy      Json?
@@ -591,6 +592,26 @@ model AppRelease {
 model Setting {
   key   String @id
   value Json
+}
+
+/// An employee asks for time of a day to be counted as worked; approved = an AttendanceAdjustment (adjustmentId).
+model TimeCorrection {
+  id           String    @id @default(uuid())
+  employeeId   String
+  employee     Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  date         DateTime  @db.Date
+  fromAt       DateTime
+  toAt         DateTime
+  reason       String
+  status       String    @default("PENDING") // PENDING | APPROVED | REJECTED | CANCELLED
+  adminNote    String?
+  decidedBy    String?
+  decidedAt    DateTime?
+  adjustmentId String?
+  createdAt    DateTime  @default(now())
+
+  @@index([employeeId, date])
+  @@index([status, createdAt])
 }
 
 model ClientVisit {

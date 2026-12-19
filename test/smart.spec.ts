@@ -3,6 +3,7 @@ import 'reflect-metadata';
 import * as assert from 'assert';
 import { AttendanceService } from '../src/attendance/attendance.service';
 import { cleanDetection, confidenceOf, liveStatus, resolveDetection } from '../src/attendance/detection';
+import { CorrectionsController } from '../src/attendance/corrections.controller';
 import { overtimeOf, resolveRules } from '../src/attendance/rules';
 import { workDay } from '../src/common/time';
 
@@ -16,7 +17,7 @@ function setup(o: { rec?: any; shift?: any; detection?: any; visits?: [string, s
   const date = new Date(DAY + 'T00:00:00Z'), shift = { ...SHIFT, ...o.shift };
   const office = { id: 'o1', name: 'Office', timezone: 'Asia/Kolkata', detection: o.detection, geofence: { ...IN, radiusM: 100 } };
   const e: any = { id: 'e1', name: 'A', employeeCode: 'E1', active: true, officeId: 'o1', office, shift, attendanceRules: null };
-  const S: any = { r: null, p: null, flags: [] as any[], notes: [] as any[], sent: [] as string[] };
+  const S: any = { r: null, p: null, flags: [] as any[], adj: [] as any[], ask: [] as any[], notes: [] as any[], sent: [] as string[] };
   if (o.rec !== null) {
     S.r = { id: 'r1', employeeId: 'e1', date, status: 'WORKING', statusOverride: null, checkIn: t('10:00'), checkOut: null, lateMinutes: 0, shortHours: false, wfh: false, verifyStatus: 'VERIFIED', events: [{ id: 'c', type: 'CHECK_IN', at: t('10:00'), source: 'app', method: 'biometric', verify: 'VERIFIED' }], ...o.rec };
     S.p = { id: 'p1', employeeId: 'e1', date, stage: 'CHECKED_IN', zoneInside: true, zoneAt: t('10:00'), pendingKind: null, pendingAt: null, employee: e };
@@ -30,7 +31,9 @@ function setup(o: { rec?: any; shift?: any; detection?: any; visits?: [string, s
   const prisma: any = {
     employee: { findUnique: async () => e, findUniqueOrThrow: async () => e },
     setting: { findMany: async () => Object.entries(o.settings || {}).map(([key, value]) => ({ key, value })), findUnique: async () => null },
-    attendanceAdjustment: none, leaveRequest: { findFirst: async ({ where }: any) => (o.leave && where.half === null ? { id: 'l1', half: null, lopDates: [] } : o.half && where.half?.not === null ? { half: o.half } : null), findMany: async () => [] }, holiday: none, deviceRegistration: { count: async () => 1 },
+    attendanceAdjustment: { findMany: async () => S.adj, findFirst: async () => S.adj.at(-1) ?? null, findUnique: async ({ where }: any) => S.adj.find((a: any) => a.id === where.id) ?? null, create: async ({ data }: any) => (S.adj.push({ id: 'a' + S.adj.length, ...data }), data), delete: async ({ where }: any) => { S.adj = S.adj.filter((a: any) => a.id !== where.id); } }, auditLog: { create: async () => ({}) },
+    timeCorrection: { findFirst: async ({ where }: any) => S.ask.find((c: any) => (!where.id || (where.id.not ? c.id !== where.id.not : c.id === where.id)) && (!where.status || where.status.in.includes(c.status)) && (!where.fromAt || (c.fromAt < where.fromAt.lt && c.toAt > where.toAt.gt))) ?? null, create: async ({ data }: any) => { const c = { id: 'c' + S.ask.length, status: 'PENDING', adjustmentId: null, employee: e, ...data }; S.ask.push(c); return c; }, update: async ({ where, data }: any) => Object.assign(S.ask.find((c: any) => c.id === where.id), data), updateMany: async ({ where, data }: any) => { const l = S.ask.filter((c: any) => c.id === where.id && c.status === where.status); l.forEach((c: any) => Object.assign(c, data)); return { count: l.length }; } },
+    leaveRequest: { findFirst: async ({ where }: any) => (o.leave && where.half === null ? { id: 'l1', half: null, lopDates: [] } : o.half && where.half?.not === null ? { half: o.half } : null), findMany: async () => [] }, holiday: none, deviceRegistration: { count: async () => 1 },
     officeWifi: { findMany: async () => (o.wifi ? [{ bssid: 'aa:bb:cc:dd:ee:ff', publicIp: null }] : []) },
     clientVisit: { findMany: async () => visits, findFirst: async ({ where }: any) => visits.find(v => v.fromAt <= where.fromAt.lte && v.toAt >= where.toAt.gte) ?? null },
     notification: { count: async ({ where }: any) => S.notes.filter((n: any) => n.type === where.type).length, findMany: async ({ where }: any) => S.notes.filter((n: any) => n.type === where.type).reverse() },
@@ -59,8 +62,9 @@ function setup(o: { rec?: any; shift?: any; detection?: any; visits?: [string, s
     try { return (await svc.zone('e1', { at: T, ...p, accuracyM: 12, ...x } as any)).action; } finally { Date.now = real; }
   };
   const sessions = async (now: Date) => (await svc.sessions(S.r, shift, 'Asia/Kolkata', now)).map(s => [s.type, s.minutes, s.status]);
-  const parts = (now: Date) => svc.partsOf(S.r, visits, shift, 'Asia/Kolkata', 480, now).map(p => [p.kind, p.minutes]);
-  return { S, svc, go, sessions, parts };
+  const parts = (now: Date) => svc.partsOf({ ...S.r, adjustments: S.adj }, visits, shift, 'Asia/Kolkata', 480, now).map(p => [p.kind, p.minutes]);
+  const ask = new CorrectionsController(prisma, notify, svc);
+  return { S, svc, go, sessions, parts, ask };
 }
 const kinds = (x: any) => x.S.flags.map((f: any) => f.kind).sort();
 
@@ -249,6 +253,23 @@ const kinds = (x: any) => x.S.flags.map((f: any) => f.kind).sort();
   assert.deepEqual(x.parts(t('14:00')), [['LATE', 30], ['WORK', 150], ['BREAK', 30], ['WORK', 30]]);
   await x.go('15:00', FAR); await x.go('16:00', IN); await x.go('18:00', FAR); x.S.r.status = 'LATE';
   assert.deepEqual(x.parts(t('23:00')), [['LATE', 30], ['WORK', 150], ['BREAK', 30], ['WORK', 90], ['LOP', 60], ['WORK', 120]]);
+  // Time correction: came at 10:30 (phone was late to record), left 17:00-18:00 for the bank. Asks for both; the admin approves one after the other.
+  const me: any = { kind: 'employee', id: 'e1' }, boss: any = { kind: 'admin', id: 'a1', role: 'SUPER_ADMIN' }, sameMonth = DAY.slice(0, 7) === new Date(Date.now() + 330 * 6e4).toISOString().slice(0, 7);
+  x = setup({ rec: { checkIn: t('10:30'), lateMinutes: 30, arrivalLateMin: 30, events: [{ id: 'c', type: 'CHECK_IN', at: t('10:30'), source: 'app' }] } }); await x.go('17:00', FAR); await x.svc.autoClose(t('18:15')); assert.equal(x.S.r.workMinutes, 390);
+  if (sameMonth) { // the first day of a month: yesterday was the month before, and can not be asked for
+    const q = (from: string, to: string, more: any = {}) => ({ date: DAY, from, to, reason: 'Was in the office', ...more });
+    await assert.rejects(x.ask.ask(me, q('10:30', '10:00')), /after the start/); await assert.rejects(x.ask.ask(me, q('10:00', '10:30', { reason: '' })), /Write the reason/); await assert.rejects(x.ask.ask(me, q('10:00', '10:30', { date: '2020-01-05' })), /last day of the month/);
+    await x.ask.ask(me, q('10:00', '10:30')); await assert.rejects(x.ask.ask(me, q('10:15', '10:45')), /already asked/); assert.equal(x.S.r.workMinutes, 390); // waiting changes nothing
+    await x.ask.edit(me, 'c0', q('10:00', '10:30', { reason: 'Meeting at the gate' })); assert.equal(x.S.ask[0].reason, 'Meeting at the gate');
+    await x.ask.decide(boss, 'c0', { status: 'APPROVED' }); assert.deepEqual([x.S.r.workMinutes, x.S.r.arrivalLateMin], [420, 0]); assert.deepEqual(x.parts(t('23:00')).slice(0, 2), [['MARKED', 30], ['WORK', 390]]);
+    await assert.rejects(x.ask.cancel(me, 'c0'), /Only waiting/); await assert.rejects(x.ask.decide(boss, 'c0', { status: 'APPROVED' }), /already approved/);
+    await x.ask.ask(me, q('17:00', '18:00')); await x.ask.decide(boss, 'c1', { status: 'APPROVED', from: '17:00', to: '17:30' }); assert.equal(x.S.r.workMinutes, 450); // the admin gives half of it
+    await x.ask.decide(boss, 'c0', { status: 'REJECTED', note: 'no' }); assert.equal(x.S.r.arrivalLateMin, 30); assert.equal(x.S.r.workMinutes, 420); // approval taken back
+    await x.ask.ask(me, q('10:00', '10:30')); await x.ask.cancel(me, 'c2'); assert.equal(x.S.ask[2].status, 'CANCELLED');
+  }
+  // Time marked by the admin that is counted anyway (extra hours, a visit after the check-out) is not counted twice.
+  x = setup(); await x.go('18:00', FAR); await x.go('18:30', IN); await x.go('19:30', FAR); assert.equal(x.S.r.workMinutes, 540); await x.svc.addWorkedTime('a1', 'e1', DAY, [{ from: '18:00', to: '19:30' }], 'x'); assert.equal(x.S.r.workMinutes, 570);
+
   // Not here yet: late until now, at most until the shift end; nothing in the allowed minutes, on leave, or for another day.
   x = setup({ rec: null }); const late = async (now: Date) => (await x.svc.notHereYet('e1', DAY, now)).map(p => p.minutes);
   assert.deepEqual([await late(t('10:05')), await late(t('11:15')), await late(t('20:00')), await late(t('11:00', 1))], [[], [75], [480], []]);

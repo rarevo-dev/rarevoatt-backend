@@ -1,4 +1,4 @@
-import { visitsAfterCheckOut, visitsBeforeCheckIn } from './rules';
+import { mergeRanges, visitsAfterCheckOut, visitsBeforeCheckIn } from './rules';
 
 /**
  * Office detection settings. Defaults, then the office's own values, then the shift's. Admin: Office locations / Shifts.
@@ -46,14 +46,14 @@ export function confidenceOf(s: { inside: boolean; outM: number | null; accuracy
 export interface SessionEvent { id?: string; type: string; at: Date; source?: string | null; method?: string | null; verify?: string | null; confidence?: string | null }
 export interface Session { id: string | null; type: 'NORMAL' | 'ADDITIONAL' | 'VISIT'; in: Date; out: Date | null; minutes: number; inSource: string | null; inMethod: string | null; outSource: string | null; outMethod: string | null; verify: string | null; confidence: string | null; automatic: boolean; status: 'OPEN' | 'CLOSED' }
 
-export interface DayPart { kind: 'WORK' | 'VISIT' | 'EXTRA' | 'LEAVE' | 'OUT' | 'LOP' | 'LATE' | 'BREAK'; from: Date; to: Date; minutes: number }
+export interface DayPart { kind: 'WORK' | 'VISIT' | 'EXTRA' | 'LEAVE' | 'OUT' | 'LOP' | 'LATE' | 'BREAK' | 'MARKED'; from: Date; to: Date; minutes: number }
 /**
  * The day from shift start to end in one line: worked, client visit, additional time, half-day leave, and the time
  * missing in between. Missing time is loss of pay (LOP) once the day is finished below its full hours; otherwise it is
  * just time out. The time from the shift start until they came is LATE. `breaks` (by button) are cut out of the work.
  * Gaps up to `graceMinutes` are left out.
  */
-export function dayParts(sessions: Session[], shift: { start: Date; end: Date }, o: { leave?: { from: Date; to: Date } | null; short: boolean; graceMinutes: number; until?: Date; late?: boolean; breaks?: { from: Date; to: Date }[] }): DayPart[] {
+export function dayParts(sessions: Session[], shift: { start: Date; end: Date }, o: { leave?: { from: Date; to: Date } | null; short: boolean; graceMinutes: number; until?: Date; late?: boolean; breaks?: { from: Date; to: Date }[]; marked?: { fromAt: Date; toAt: Date }[] }): DayPart[] {
   const min = (a: Date, b: Date) => Math.round((+b - +a) / 60e3), KIND = { NORMAL: 'WORK', VISIT: 'VISIT', ADDITIONAL: 'EXTRA' } as const;
   const list: DayPart[] = sessions.flatMap(s => {
     const p: DayPart = { kind: KIND[s.type], from: s.in, to: s.out || new Date(+s.in + s.minutes * 60e3), minutes: s.minutes }, out: DayPart[] = [];
@@ -74,7 +74,13 @@ export function dayParts(sessions: Session[], shift: { start: Date; end: Date },
   list.sort((a, b) => +a.from - +b.from);
   const end = o.until && +o.until < +shift.end ? o.until : shift.end, gaps: DayPart[] = [];
   let at = +shift.start;
-  const gap = (to: number, first = false) => { const a = new Date(at), b = new Date(Math.min(to, +end)); if (min(a, b) > o.graceMinutes) gaps.push({ kind: first && o.late ? 'LATE' : o.short ? 'LOP' : 'OUT', from: a, to: b, minutes: min(a, b) }); };
+  const marked = mergeRanges(o.marked || []);
+  const gap = (to: number, first = false) => {
+    const z = Math.min(to, +end), put = (kind: DayPart['kind'], x: number, y: number, least: number) => { const a = new Date(x), b = new Date(y); if (min(a, b) > least) gaps.push({ kind, from: a, to: b, minutes: min(a, b) }); };
+    let x = at;
+    // Time the admin counted as worked is not missing.
+    for (const [a, b] of [...marked, [Infinity, Infinity]]) { const m = Math.max(x, Math.min(a, z)), n = Math.min(b, z); put(first && o.late ? 'LATE' : o.short ? 'LOP' : 'OUT', x, m, o.graceMinutes); if (n > m && a < z) { put('MARKED', m, n, 0); x = n; } else x = Math.max(x, m); if (x >= z) break; }
+  };
   for (const p of list) { if (+p.from > at) gap(+p.from, at === +shift.start); at = Math.max(at, +p.to); }
   gap(+end);
   return [...list, ...gaps].sort((a, b) => +a.from - +b.from);

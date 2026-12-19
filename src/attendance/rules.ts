@@ -179,14 +179,15 @@ export function computeDay(events: DayEvent[], checkIn: Date | null, end: Date |
   if (!checkIn || !end) checkIn = end = null;
   const sorted = [...events].sort((a, b) => +a.at - +b.at);
   const spans: { a: number; b: number; open: boolean; exit: boolean; visitStart: boolean }[] = [];
+  const elsewhere: { fromAt: Date; toAt: Date }[] = []; // counted already: extra hours, visits outside check-in and check-out
   let cur: DayEvent | null = null, xStart: number | null = null, extraMs = 0;
   for (const ev of sorted) {
     if (ev.type === 'BREAK_START' && !cur) cur = ev;
     else if (ev.type === 'BREAK_END' && cur) { spans.push({ a: +cur.at, b: end ? Math.min(+ev.at, +end) : +ev.at, open: false, exit: cur.source === 'geofence', visitStart: cur.method === 'visit' }); cur = null; }
     else if (ev.type === 'EXTRA_IN' && xStart == null) xStart = +ev.at;
-    else if (ev.type === 'EXTRA_OUT' && xStart != null) { extraMs += +ev.at - xStart; xStart = null; }
+    else if (ev.type === 'EXTRA_OUT' && xStart != null) { extraMs += +ev.at - xStart; elsewhere.push({ fromAt: new Date(xStart), toAt: ev.at }); xStart = null; }
   }
-  if (xStart != null && now && +now > xStart) extraMs += +now - xStart; // additional hours still running: count up to now
+  if (xStart != null && now && +now > xStart) { extraMs += +now - xStart; elsewhere.push({ fromAt: new Date(xStart), toAt: now }); } // additional hours still running: count up to now
   if (cur && end) spans.push({ a: +cur.at, b: +end, open: true, exit: cur.source === 'geofence', visitStart: cur.method === 'visit' });
   const grace = r.exitGraceMinutes * 60e3;
   let breakMs = 0, visitMs = 0, exitMs = 0, outMs = 0; // outMs: time out of the office (when that counts as checked out)
@@ -216,11 +217,12 @@ export function computeDay(events: DayEvent[], checkIn: Date | null, end: Date |
     if (s.exit) { exitMs += s.b - s.a; exits.push({ out: new Date(s.a), back: s.open ? null : new Date(s.b), minutes: Math.round((s.b - s.a) / 60000), visit: s.visitStart || v > 0, visitMinutes: Math.round(v / 60000) }); }
   }
   const min = (ms: number) => Math.round(ms / 60000);
-  const later = visitsAfterCheckOut(sorted, end, visits, now ?? new Date()), laterMin = min([...visitsBeforeCheckIn(checkIn, visits), ...later].reduce((t, v) => t + +v.to - +v.from, 0)); // at the client without a check-in
+  const later = visitsAfterCheckOut(sorted, end, visits, now ?? new Date()), apart = [...visitsBeforeCheckIn(checkIn, visits), ...later], laterMin = min(apart.reduce((t, v) => t + +v.to - +v.from, 0)); // at the client without a check-in
   const breakMinutes = min(breakMs), visitMinutes = min(visitMs) + laterMin, extraMinutes = min(extraMs);
   const extraBreakMinutes = Math.max(0, breakMinutes - r.breakMinutes);
   const span = checkIn && end ? Math.max(0, min(+end - +checkIn)) : 0;
-  const manualOutside = checkIn && end ? manualMs - overlapMs(+checkIn, +end, man) : manualMs;
+  const twice = mergeRanges([...elsewhere, ...apart.map(v => ({ fromAt: v.from, toAt: v.to }))]).reduce((t, [a, b]) => t + overlapMs(a, b, man), 0); // marked by the admin and counted anyway
+  const manualOutside = Math.max(0, (checkIn && end ? manualMs - overlapMs(+checkIn, +end, man) : manualMs) - twice);
   const outMinutes = min(outMs);
   const shiftWork = Math.max(0, span - outMinutes - (r.breakPaid ? extraBreakMinutes : breakMinutes) + min(manualOutside));
   const workMinutes = shiftWork + extraMinutes + laterMin; // extra hours (after check-out / additional hours) are part of worked hours

@@ -60,7 +60,9 @@ export class AuthController {
     const e = await this.checkEmployee(b);
     const d = deviceFrom(b, clientIp(req));
     if (!d) throw new BadRequestException('Please update the RarevoAtt app to log in.');
-    const other = await this.devices.activeOther(e.id, d.deviceId);
+    // The test login for Google Play's reviewers (setting): they use several phones and can not wait for an approval.
+    const review = String((await this.prisma.setting.findUnique({ where: { key: 'reviewEmployeeCode' } }))?.value ?? '').trim().toUpperCase(), tester = !!review && review === e.employeeCode.toUpperCase();
+    const other = tester ? null : await this.devices.activeOther(e.id, d.deviceId);
     if (other) {
       await this.devices.event(e.id, 'BLOCKED', d);
       const pending = await this.prisma.deviceRequest.findFirst({ where: { employeeId: e.id, deviceId: d.deviceId, status: 'PENDING' } });
@@ -72,7 +74,7 @@ export class AuthController {
         activeDevice: { name: describe(other), platform: other.platform, since: other.lastSeen }, requestPending: !!pending,
       });
     }
-    const approval = await this.devices.approvalFor(e.id, d.deviceId);
+    const approval = tester ? null : await this.devices.approvalFor(e.id, d.deviceId);
     if (approval === false) {
       await this.devices.event(e.id, 'BLOCKED', d, { note: 'Login after logout needs admin approval' });
       const pending = await this.prisma.deviceRequest.findFirst({ where: { employeeId: e.id, deviceId: d.deviceId, status: 'PENDING' } });

@@ -53,6 +53,7 @@ export class MonthService {
       // The phone was not seen at the shift end: the leaving time is not known until an admin checks the day.
       this.prisma.attendanceException.findMany({ where: { employeeId: { in: ids }, ...inMonth, kind: 'NO_LOCATION_AT_END', status: 'OPEN' }, select: { employeeId: true, date: true } }),
     ]);
+    const asked = withSessions ? await this.prisma.timeCorrection.findMany({ where: { employeeId: { in: ids }, ...inMonth, status: { not: 'CANCELLED' } }, orderBy: { createdAt: 'asc' }, select: { id: true, employeeId: true, date: true, fromAt: true, toAt: true, reason: true, status: true, adminNote: true } }) : [];
     const hol = new Map(holidays.map(h => [iso(h.date), h.name]));
 
     return shown.map(e => {
@@ -70,7 +71,7 @@ export class MonthService {
         // When they came and left, trip by trip (only where single days are shown).
         const grace = e.shift?.exitDelayMinutes ?? 15, stays = r?.checkIn && (withSessions || went.length) ? sessionsOf(r, r.events, r.needMinutes === 0 ? null : end, grace, now, went) : [];
         const sessions = withSessions && r?.checkIn ? stays.map(s => ({ type: s.type, in: s.in, out: s.out, minutes: s.minutes })) : undefined;
-        return { ...x, breakMinutes: r?.breakMinutes ?? 0, sessions, visits: visitsOfDay(stays, went, r?.needMinutes === 0 ? null : end, grace, x.lop), holiday: hol.get(date) ?? null, leave: l && kind !== 'OFF' && kind !== 'HOLIDAY' ? { kind: l.kind, name: l.leaveType?.name ?? null, lop, from: l.leaveFrom, to: l.leaveTo } : null };
+        return { ...x, breakMinutes: r?.breakMinutes ?? 0, sessions, corrections: asked.filter(c => c.employeeId === e.id && iso(c.date) === date), visits: visitsOfDay(stays, went, r?.needMinutes === 0 ? null : end, grace, x.lop), holiday: hol.get(date) ?? null, leave: l && kind !== 'OFF' && kind !== 'HOLIDAY' ? { kind: l.kind, name: l.leaveType?.name ?? null, lop, from: l.leaveFrom, to: l.leaveTo } : null };
       });
       return {
         // Set when the month does not start on the 1st for this person: joined, or attendance began, on that day.

@@ -90,13 +90,16 @@ export class AttendanceService implements OnApplicationBootstrap {
     if (r.checkIn && r.checkOut) await this.recompute(r.id);
   }
 
-  /** Minutes late for a check-in at `at` (minutes of the day): without the time an approved client visit covers, 0 within the grace. */
+  /** Minutes late for a check-in at `at` (minutes of the day): without the time an approved client visit or the admin covers, 0 within the grace. */
   private async lateBy(e: { id: string; shift?: any; office?: any }, date: Date, start: number, at: number) {
     const grace = e.shift?.graceMinutes ?? 10;
     if (at - start <= grace) return 0;
     const tz = e.office?.timezone || 'Asia/Kolkata', day = date.toISOString().slice(0, 10), a = +zonedTime(day, start, tz), z = +zonedTime(day, at, tz);
-    const visits = await this.prisma.clientVisit.findMany({ where: { employeeId: e.id, date, status: 'APPROVED' } });
-    const covered = mergeRanges(visits).reduce((t, [x, y]) => t + Math.max(0, Math.min(y, z) - Math.max(x, a)), 0), late = at - start - Math.round(covered / 60e3);
+    const [visits, marked] = await Promise.all([
+      this.prisma.clientVisit.findMany({ where: { employeeId: e.id, date, status: 'APPROVED' } }),
+      this.prisma.attendanceAdjustment.findMany({ where: { employeeId: e.id, record: { date } }, select: { fromAt: true, toAt: true } }), // time the admin counted as worked
+    ]);
+    const covered = mergeRanges([...visits, ...marked]).reduce((t, [x, y]) => t + Math.max(0, Math.min(y, z) - Math.max(x, a)), 0), late = at - start - Math.round(covered / 60e3);
     return late > grace ? late : 0;
   }
 
@@ -160,14 +163,14 @@ export class AttendanceService implements OnApplicationBootstrap {
   }
 
   /** One day in parts (worked, client visit, additional, leave, missing), for records and calendars. */
-  partsOf(rec: { date: Date; checkIn: Date | null; checkOut: Date | null; workMinutes: number; leaveUsed?: number | null; status?: string; leaveHalf?: string | null; leaveWeight?: number | null; leaveFrom?: string | null; leaveTo?: string | null; needMinutes?: number | null; events: any[] }, visits: { fromAt: Date; toAt: Date }[], shift: any, tz: string, minWorkMinutes: number, now = new Date()) {
+  partsOf(rec: { date: Date; checkIn: Date | null; checkOut: Date | null; workMinutes: number; leaveUsed?: number | null; status?: string; leaveHalf?: string | null; leaveWeight?: number | null; leaveFrom?: string | null; leaveTo?: string | null; needMinutes?: number | null; adjustments?: { fromAt: Date; toAt: Date }[]; events: any[] }, visits: { fromAt: Date; toAt: Date }[], shift: any, tz: string, minWorkMinutes: number, now = new Date()) {
     if (!rec.checkIn) return [];
     // Weekly off / holiday: no shift to fill, so nothing can be missing.
     if (rec.needMinutes === 0) return dayParts(sessionsOf(rec, rec.events, null, shift?.exitDelayMinutes ?? 15, now, visits), { start: rec.checkIn, end: rec.checkIn }, { short: false, graceMinutes: 10 });
     const day = rec.date.toISOString().slice(0, 10), t = shiftTimes(shift), at = (m: number) => zonedTime(day, m, tz), span = workingSpan(t, rec), off = leaveSpan(t, rec);
     const ss = sessionsOf(rec, rec.events, at(t.end), shift?.exitDelayMinutes ?? 15, now, visits);
     return dayParts(ss, { start: at(span.start), end: at(span.end) }, {
-      late: rec.leaveUsed == null, breaks: breaksOf(rec.events, rec.checkOut || now),
+      late: rec.leaveUsed == null, breaks: breaksOf(rec.events, rec.checkOut || now), marked: rec.adjustments ?? [],
       leave: off && { from: at(off.start), to: at(off.end) },
       short: !!rec.checkOut && ['LATE', 'HALF_DAY'].includes(rec.status || '') && rec.workMinutes < forDay({ minWorkMinutes }, rec).minWorkMinutes, graceMinutes: Math.max(shift?.graceMinutes ?? 10, 10), until: now,
     });
@@ -679,6 +682,7 @@ export class AttendanceService implements OnApplicationBootstrap {
     if (!list.length) throw new BadRequestException('Choose the hours to mark as worked');
     const rec = await this.recordForAdjust(employeeId, date);
     for (const r of list) await this.prisma.attendanceAdjustment.create({ data: { recordId: rec.id, employeeId, fromAt: zonedTime(date, r.a, tz), toAt: zonedTime(date, r.b, tz), note: note || null, byAdminId: adminId } });
+    if (rec.checkIn) await this.applyLeave(employeeId, dateOnly(date)); // less late, when the morning is covered
     const upd = await this.recompute(rec.id);
     const mins = list.reduce((t, r) => t + r.b - r.a, 0);
     await this.notify.toEmployee(employeeId, 'attendance_adjusted', 'Attendance updated by your admin', `${Math.floor(mins / 60)}h ${mins % 60}m on ${date} marked as worked (${list.map(r => `${String(Math.floor(r.a / 60)).padStart(2, '0')}:${String(r.a % 60).padStart(2, '0')}-${String(Math.floor(r.b / 60) % 24).padStart(2, '0')}:${String(r.b % 60).padStart(2, '0')}`).join(', ')}).${note ? ` Note: ${note}` : ''}`);
@@ -690,6 +694,8 @@ export class AttendanceService implements OnApplicationBootstrap {
     const a = await this.prisma.attendanceAdjustment.findUnique({ where: { id } });
     if (!a) throw new NotFoundException();
     await this.prisma.attendanceAdjustment.delete({ where: { id } });
+    const day = await this.prisma.attendanceRecord.findUnique({ where: { id: a.recordId }, select: { date: true, checkIn: true } });
+    if (day?.checkIn) await this.applyLeave(a.employeeId, day.date);
     return this.recompute(a.recordId);
   }
 

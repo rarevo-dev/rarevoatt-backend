@@ -29,7 +29,7 @@ function world(o: { holidays?: string[]; leaves?: any[]; settings?: any; shift?:
     setting: { findMany: async () => Object.entries(settings).map(([key, value]) => ({ key, value })), findUnique: async ({ where }: any) => (where.key in settings ? { value: settings[where.key] } : null) },
     holiday: { findUnique: async ({ where }: any) => ((o.holidays || []).includes(iso(where.date)) ? { name: 'Holiday' } : null), findMany: async () => (o.holidays || []).map(d => ({ name: 'Holiday', date: day(d) })) },
     leaveRequest: { findFirst: async ({ where }: any) => leaveHit(where)[0] ?? null, findMany: async () => o.leaves || [] },
-    clientVisit: { findMany: async () => [], findFirst: async () => null }, officeWifi: { findMany: async () => [] }, notification: { count: async () => 0, findMany: async () => [] },
+    timeCorrection: { findMany: async () => [] }, clientVisit: { findMany: async () => [], findFirst: async () => null }, officeWifi: { findMany: async () => [] }, notification: { count: async () => 0, findMany: async () => [] },
     attendanceException: { findMany: async () => exceptions, deleteMany: async () => ({}) }, auditLog: { create: async ({ data }: any) => audits.push({ createdAt: new Date(), admin: { name: 'Boss' }, ...data }), findMany: async () => audits },
     attendanceAdjustment: { findMany: async ({ where }: any) => adjustments.filter(a => a.recordId === where.recordId), create: async ({ data }: any) => adjustments.push(data) },
     presence: { findUnique: async () => null, upsert: async () => ({}), updateMany: async () => ({}) },
