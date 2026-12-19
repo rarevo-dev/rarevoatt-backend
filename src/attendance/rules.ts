@@ -147,6 +147,32 @@ export function mergeRanges(list: { fromAt: Date; toAt: Date }[]): [number, numb
 }
 const overlapMs = (a: number, b: number, ranges: [number, number][]) => ranges.reduce((t, [x, y]) => t + Math.max(0, Math.min(b, y) - Math.max(a, x)), 0);
 
+/** Approved client visits before they checked in at the office: they went to the client first. */
+export const visitsBeforeCheckIn = (checkIn: Date | null, visits: { fromAt: Date; toAt: Date }[]) => (!checkIn ? [] : mergeRanges(visits).filter(([a]) => a < +checkIn).map(([a, b]) => ({ from: new Date(a), to: new Date(Math.min(b, +checkIn)) })));
+
+/**
+ * Approved client visits after the check-out (they left for the client once the shift was over, or checked out first):
+ * their time up to now, without the time they were back in the office (additional hours).
+ */
+export function visitsAfterCheckOut(events: { type: string; at: Date }[], checkOut: Date | null, visits: { fromAt: Date; toAt: Date }[], now: Date): { from: Date; to: Date; open: boolean }[] {
+  if (!checkOut) return [];
+  const back: [number, number][] = [];
+  let on: number | null = null;
+  for (const e of [...events].sort((a, b) => +a.at - +b.at)) {
+    if (e.type === 'EXTRA_IN' && on == null) on = +e.at;
+    else if (e.type === 'EXTRA_OUT' && on != null) { back.push([on, +e.at]); on = null; }
+  }
+  if (on != null) back.push([on, Infinity]);
+  const out: { from: Date; to: Date; open: boolean }[] = [];
+  for (const [a, b] of mergeRanges(visits)) {
+    let t = Math.max(a, +checkOut);
+    const z = Math.min(b, +now), add = (x: number, y: number) => { if (y - x >= 1000) out.push({ from: new Date(x), to: new Date(y), open: y === +now && b > +now }); };
+    for (const [x, y] of back) { if (y <= t || x >= z) continue; add(t, Math.min(x, z)); t = Math.max(t, y); }
+    add(t, z);
+  }
+  return out;
+}
+
 export function computeDay(events: DayEvent[], checkIn: Date | null, end: Date | null, visits: { fromAt: Date; toAt: Date }[], r: DayRules, manual: { fromAt: Date; toAt: Date }[] = [], now?: Date) {
   const man = mergeRanges(manual);
   const manualMs = man.reduce((t, [a, b]) => t + b - a, 0);
@@ -190,13 +216,14 @@ export function computeDay(events: DayEvent[], checkIn: Date | null, end: Date |
     if (s.exit) { exitMs += s.b - s.a; exits.push({ out: new Date(s.a), back: s.open ? null : new Date(s.b), minutes: Math.round((s.b - s.a) / 60000), visit: s.visitStart || v > 0, visitMinutes: Math.round(v / 60000) }); }
   }
   const min = (ms: number) => Math.round(ms / 60000);
-  const breakMinutes = min(breakMs), visitMinutes = min(visitMs), extraMinutes = min(extraMs);
+  const later = visitsAfterCheckOut(sorted, end, visits, now ?? new Date()), laterMin = min([...visitsBeforeCheckIn(checkIn, visits), ...later].reduce((t, v) => t + +v.to - +v.from, 0)); // at the client without a check-in
+  const breakMinutes = min(breakMs), visitMinutes = min(visitMs) + laterMin, extraMinutes = min(extraMs);
   const extraBreakMinutes = Math.max(0, breakMinutes - r.breakMinutes);
   const span = checkIn && end ? Math.max(0, min(+end - +checkIn)) : 0;
   const manualOutside = checkIn && end ? manualMs - overlapMs(+checkIn, +end, man) : manualMs;
   const outMinutes = min(outMs);
   const shiftWork = Math.max(0, span - outMinutes - (r.breakPaid ? extraBreakMinutes : breakMinutes) + min(manualOutside));
-  const workMinutes = shiftWork + extraMinutes; // extra hours (after check-out / additional hours) are part of worked hours
+  const workMinutes = shiftWork + extraMinutes + laterMin; // extra hours (after check-out / additional hours) are part of worked hours
   const halfDay = workMinutes < r.halfDayMinutes;
   return {
     workMinutes, breakMinutes, visitMinutes, extraMinutes, extraBreakMinutes,
@@ -219,7 +246,7 @@ export function afterShiftOf(r: { checkIn: Date | null; checkOut: Date | null; w
   if (!(r.workMinutes > 0)) return 0;
   if (r.needMinutes === 0) return r.workMinutes;
   const end = r.checkOut || now || null, cut = (d: Date) => (+d > +shiftEnd ? shiftEnd : d);
-  const last = Math.max(+(end || 0), ...events.filter(e => e.type.startsWith('EXTRA')).map(e => +(e.type === 'EXTRA_IN' && now ? now : e.at)), ...manual.map(m => +m.toAt));
+  const last = Math.max(+(end || 0), ...events.filter(e => e.type.startsWith('EXTRA')).map(e => +(e.type === 'EXTRA_IN' && now ? now : e.at)), ...manual.map(m => +m.toAt), ...visitsAfterCheckOut(events, r.checkOut, visits, now ?? new Date()).map(v => +v.to));
   if (last <= +shiftEnd + 60e3) return 0;
   const evs = events.filter(e => e.type !== 'EXTRA_IN' || +e.at < +shiftEnd).map(e => (e.type === 'EXTRA_OUT' ? { ...e, at: cut(e.at) } : e));
   const started = r.checkIn && end && +r.checkIn < +shiftEnd, man = manual.filter(m => +m.fromAt < +shiftEnd).map(m => ({ fromAt: m.fromAt, toAt: cut(m.toAt) }));

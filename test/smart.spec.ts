@@ -2,7 +2,7 @@
 import 'reflect-metadata';
 import * as assert from 'assert';
 import { AttendanceService } from '../src/attendance/attendance.service';
-import { cleanDetection, confidenceOf, resolveDetection } from '../src/attendance/detection';
+import { cleanDetection, confidenceOf, liveStatus, resolveDetection } from '../src/attendance/detection';
 import { overtimeOf, resolveRules } from '../src/attendance/rules';
 import { workDay } from '../src/common/time';
 
@@ -22,6 +22,7 @@ function setup(o: { rec?: any; shift?: any; detection?: any; visits?: [string, s
     S.p = { id: 'p1', employeeId: 'e1', date, stage: 'CHECKED_IN', zoneInside: true, zoneAt: t('10:00'), pendingKind: null, pendingAt: null, employee: e };
   }
   const visits = (o.visits || []).map(([a, b], i) => ({ id: 'v' + i, employeeId: 'e1', date, fromAt: t(a), toAt: t(b), client: 'Client', status: 'APPROVED', extraStatus: null }));
+  S.visits = visits;
   const none = { findMany: async () => [], findFirst: async () => null, findUnique: async () => null, count: async () => 0 };
   const evs = () => S.r.events.sort((a: any, b: any) => +a.at - +b.at);
   const pick = (where: any = {}) => evs().filter((x: any) => (!where.type?.in || where.type.in.includes(x.type)) && (typeof where.type !== 'string' || x.type === where.type) && (!where.verify || x.verify === where.verify) && (!where.id?.in || where.id.in.includes(x.id)) && (!where.at?.lte || x.at <= where.at.lte));
@@ -51,7 +52,8 @@ function setup(o: { rec?: any; shift?: any; detection?: any; visits?: [string, s
     },
   };
   const notify: any = { emitAdmins() {}, toEmployee: async (_: string, type: string) => { S.sent.push(type); S.notes.push({ type, createdAt: S.now || new Date() }); }, toAdmins: async () => {} };
-  const svc = new AttendanceService(prisma, notify, { setting: async (k: string, d: any) => o.settings?.[k] ?? (k === 'shortDayLateFrom' ? '2026-12-01' : d) } as any);
+  const svc = new AttendanceService(prisma, notify, { setting: async (k: string, d: any) => o.settings?.[k] ?? (k === 'shortDayLateFrom' ? '2026-12-01' : d), absenceDeduct: async () => 'LEAVE' } as any);
+  prisma.attendanceEvent.update = async ({ where, data }: any) => Object.assign(S.r.events.find((x: any) => x.id === where.id), data); prisma.attendanceEvent.deleteMany = async ({ where }: any) => { S.r.events = S.r.events.filter((x: any) => (where.id ? !where.id.in.includes(x.id) : false)); };
   const go = async (when: string | Date, p: any, x: any = {}) => {
     const T = typeof when === 'string' ? t(when) : when, real = Date.now; Date.now = () => +T + 1000; // the report arrives now
     try { return (await svc.zone('e1', { at: T, ...p, accuracyM: 12, ...x } as any)).action; } finally { Date.now = real; }
@@ -189,6 +191,57 @@ const kinds = (x: any) => x.S.flags.map((f: any) => f.kind).sort();
   x = setup({ wifi: true }); await x.go('18:20', WIFI, WIFI); await x.go('18:40', WIFI, { ...WIFI, bssid: '11:22:33:44:55:66' }); assert.equal(await x.svc.autoClose(t('19:00')), 1); assert.equal(+x.S.r.checkOut, +t('18:20'));
   // Came back after check-out in the evening, still there: the running extra time is in the total.
   x = setup({ wifi: true }); await x.go('18:05', FAR); assert.equal(await x.go('19:00', WIFI, WIFI), 'extra_start'); const ev: any = (await x.svc.liveDays([x.S.r], t('19:20'))).get('r1'); assert.deepEqual([ev.workMinutes, ev.extraMinutes, ev.afterShift], [505, 20, 25]);
+
+  // Where they are right now, through a whole visit day. Left at 13:00 without a visit; asked for it at 13:10; approved later.
+  const V = (a: string, b: string, status = 'APPROVED', more: any = {}) => ({ id: 'v', client: 'City Mall', status, fromAt: t(a), toAt: t(b), ...more });
+  const day1 = [{ type: 'CHECK_IN', at: t('10:00') }, { type: 'BREAK_START', at: t('13:00'), source: 'geofence', method: 'auto' }], open = { checkIn: t('10:00'), checkOut: null as Date | null };
+  const is = (now: string, vs: any[], evs: any[] = day1, rec = open) => { const s = liveStatus(rec, evs, vs, t('18:00'), t(now))!; return [s.state, +s.since === +t('13:00') ? '13:00' : +s.since === +t('15:00') ? '15:00' : +s.since === +t('14:00') ? '14:00' : +s.since === +t('10:00') ? '10:00' : '?', s.after ?? s.client ?? s.visitNow]; };
+  assert.deepEqual(is('12:00', [], [day1[0]]), ['OFFICE', '10:00', null]); assert.deepEqual(is('12:00', [V('11:00', '13:00')], [day1[0]]), ['OFFICE', '10:00', 'City Mall']); // visit time, still in the office
+  assert.deepEqual(is('13:05', []), ['OUT', '13:00', null]); assert.deepEqual(is('13:10', [V('13:00', '15:00', 'PENDING')]), ['VISIT_WAITING', '13:00', 'City Mall']); assert.deepEqual(is('13:30', [V('13:00', '15:00')]), ['VISIT', '13:00', 'City Mall']);
+  assert.deepEqual(is('15:05', [V('13:00', '15:00')]), ['OUT', '15:00', 'City Mall']); // time over, not back
+  assert.deepEqual(is('15:05', [V('13:00', '15:00', 'APPROVED', { extraTo: t('16:00'), extraStatus: 'PENDING' })]), ['VISIT_WAITING', '15:00', 'City Mall']);
+  assert.deepEqual(is('15:30', [V('13:00', '15:00')], day1, { ...open, checkOut: t('15:00') }), ['OUT', '15:00', 'City Mall']); assert.equal(is('18:30', [V('13:00', '15:00')], day1, { ...open, checkOut: t('15:00') })[0], 'CHECKED_OUT');
+  assert.deepEqual(is('14:30', [V('13:00', '15:00')], [...day1, { type: 'BREAK_END', at: t('14:00'), source: 'geofence' }]), ['OFFICE', '14:00', 'City Mall']); // back in the middle
+  assert.equal(is('13:30', [V('13:00', '15:00')], [day1[0], { type: 'BREAK_START', at: t('13:00'), source: 'app' }])[0], 'BREAK'); assert.equal(is('13:30', [V('13:00', '15:00', 'CANCELLED')])[0], 'OUT');
+
+  // A client visit after the shift: approved 19:30-19:55. Left at 19:28 (checked out, the shift was over), back at 19:36.
+  x = setup({ visits: [['19:30', '19:55']] }); assert.equal(await x.go('19:28', FAR), 'checked_out'); // (this test runs a day later, so closing the day already counts the whole visit)
+  const later: any = (await x.svc.liveDays([x.S.r], t('19:34'))).get('r1'); assert.deepEqual([later.workMinutes, later.visitMinutes], [572, 4]);
+  assert.equal(await x.go('19:36', IN), 'extra_start'); assert.equal(await x.svc.countLaterVisits(t('20:10')), 0); // still in the office: counted when they leave
+  assert.equal(await x.go('20:30', FAR), 'extra_end'); assert.deepEqual([x.S.r.workMinutes, x.S.r.visitMinutes, x.S.r.extraMinutes], [628, 6, 54]);
+  assert.deepEqual(x.parts(t('23:00')), [['WORK', 480], ['EXTRA', 88], ['VISIT', 6], ['EXTRA', 54]]);
+  const n2: any = await x.svc.dayNumbers(x.S.r, t('23:00')); assert.deepEqual([n2.inShift, n2.afterShift], [480, 148]);
+  // Did not come back: the approved time counts once the visit is over, and only once.
+  x = setup({ visits: [['19:30', '19:55']] }); await x.go('19:28', FAR); x.S.r.workMinutes = 568; x.S.r.visitMinutes = 0;
+  assert.equal(await x.svc.countLaterVisits(t('20:00')), 1); assert.deepEqual([x.S.r.workMinutes, x.S.r.visitMinutes], [593, 25]); assert.equal(await x.svc.countLaterVisits(t('20:05')), 0);
+  assert.equal(liveStatus({ checkIn: t('10:00'), checkOut: t('19:28') }, [], [V('19:30', '19:55')], t('18:00'), t('19:40'))!.state, 'VISIT');
+
+  // Straight to the client in the morning, no check-in anywhere: 10:00-12:00 approved. At the start they are checked in at the client.
+  const gone = (o: any) => { const m = setup({ rec: null, ...o }); m.S.p = null; return m; };
+  x = gone({ visits: [['10:00', '12:00']] }); assert.equal(await x.svc.startVisits(t('10:04')), 1); assert.equal(await x.svc.startVisits(t('10:09')), 0);
+  assert.deepEqual([+x.S.r.checkIn, x.S.r.lateMinutes, x.S.r.verifyStatus], [+t('10:00'), 0, 'VERIFIED']); assert.ok(x.S.sent.includes('visit_started'));
+  assert.equal(await x.go('11:30', IN), 'break_end'); assert.deepEqual(x.parts(t('12:30')), [['VISIT', 90], ['WORK', 60]]); // in the office half an hour before its end
+  assert.equal(await x.go('18:00', FAR), 'checked_out'); assert.deepEqual([x.S.r.workMinutes, x.S.r.visitMinutes, x.S.r.status], [480, 90, 'PRESENT']);
+  // The phone asks to check in at the office instead: that also goes on with the same day.
+  x = gone({ visits: [['10:00', '12:00']] }); await x.svc.startVisits(t('10:04')); await x.svc.punch('e1', { type: 'CHECK_IN', method: 'biometric', at: t('12:10'), ...IN } as any);
+  assert.equal(+x.S.r.checkIn, +t('10:00')); assert.deepEqual(x.parts(t('13:10')), [['VISIT', 120], ['WORK', 60]]);
+  // The whole day at the client, never at the office: a full day.
+  x = gone({ visits: [['10:00', '18:00']] }); await x.svc.startVisits(t('10:04')); assert.equal(await x.svc.endVisits(t('18:15')), 1); assert.deepEqual([x.S.r.workMinutes, x.S.r.visitMinutes, x.S.r.status], [480, 480, 'PRESENT']);
+  // Approved only in the evening: the same day, at once. Taken back: no attendance from it.
+  x = gone({ visits: [['10:00', '18:00']] }); await x.svc.visitCheckIn('e1', new Date(DAY + 'T00:00:00Z')); assert.deepEqual([x.S.r.workMinutes, +x.S.r.checkOut], [480, +t('18:00')]);
+  // Checked in at the office at 12:00 after a visit 10:00-11:30: not late for the visit, only for the half hour after it.
+  x = gone({ visits: [['10:00', '11:30']] }); await x.svc.punch('e1', { type: 'CHECK_IN', method: 'biometric', at: t('12:00'), ...IN } as any); assert.equal(x.S.r.lateMinutes, 30);
+  assert.deepEqual(x.parts(t('13:00')), [['VISIT', 90], ['OUT', 30], ['WORK', 60]]); await x.go('18:00', FAR); assert.deepEqual([x.S.r.workMinutes, x.S.r.visitMinutes], [450, 90]);
+  // The approval is taken back. Never came: no attendance. Came at 11:30: that is the check-in now, 90 min late.
+  const gate = { employeeId: 'e1', date: new Date(DAY + 'T00:00:00Z'), fromAt: t('10:00'), toAt: t('12:00'), status: 'REJECTED' };
+  x = gone({ visits: [['10:00', '12:00']] }); await x.svc.startVisits(t('10:04')); x.S.visits.length = 0; await x.svc.applyVisit(gate); assert.deepEqual([x.S.r.checkIn, x.S.r.status, x.S.r.workMinutes, x.S.r.events.length], [null, 'ABSENT', 0, 0]);
+  x = gone({ visits: [['10:00', '12:00']] }); await x.svc.startVisits(t('10:04')); await x.go('11:30', IN); x.S.visits.length = 0; await x.svc.applyVisit(gate); assert.deepEqual([+x.S.r.checkIn, x.S.r.lateMinutes], [+t('11:30'), 90]); await x.go('18:00', FAR); assert.deepEqual([x.S.r.workMinutes, x.S.r.visitMinutes], [390, 0]);
+  // Approved 13:00-18:00, but in the office until 14:00: that hour is office work; out after it = client visit for the remaining hours,
+  // without any check-in or check-out. Back 16:00-16:30: office again.
+  x = setup({ visits: [['13:00', '18:00']] }); await x.go('13:30', IN); await x.go('14:00', FAR); await x.go('16:00', IN); await x.go('16:30', FAR); assert.equal(await x.svc.endVisits(t('18:15')), 1);
+  assert.deepEqual(x.parts(t('23:00')), [['WORK', 240], ['VISIT', 120], ['WORK', 30], ['VISIT', 90]]); assert.deepEqual([x.S.r.workMinutes, x.S.r.visitMinutes, x.S.r.status], [480, 210, 'PRESENT']);
+  // At the office already, only not confirmed: not checked in by the visit.
+  x = setup({ rec: null, visits: [['10:00', '12:00']] }); x.S.p = { id: 'p1', stage: 'ARRIVED', arrivedAt: t('09:50') }; assert.equal(await x.svc.startVisits(t('10:04')), 0);
 
   // Came late (10:30), a break by button, and out of the office: each has its own colour. Late stays late also on a short day.
   x = setup({ rec: { checkIn: t('10:30'), lateMinutes: 30 } });

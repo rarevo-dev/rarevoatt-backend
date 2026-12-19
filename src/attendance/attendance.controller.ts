@@ -124,7 +124,8 @@ export class MyAttendanceController {
     const l = workDay(new Date(), tz, e.shift), shiftOver = l.minutes >= shiftTimes(e.shift).end, checkInsMax = await this.svc.maxCheckIns(), checkInsUsed = record?.checkIn ? this.svc.checkIns(record.events, e.shift) : 0;
     const checkInAgain = !!record?.checkOut && !shiftOver && (checkInsMax == null || checkInsUsed < checkInsMax);
     const onLeave = !record?.checkIn && !!(await this.svc.fullLeave(u.id, date)); // on leave today: checking in gives it back
-    return { onLeave, shiftOver, checkInsMax, checkInsUsed, checkInAgain, date: date.toISOString().slice(0, 10), sessions, returnToConfirm, overtime, detection: resolveDetection(e.office?.detection, e.shift?.detection), record, presence, day, rules, anywhere: e.anywhereAccess, wfhToday: !!wfhReq && rules.wfhRequiresCheckIn, serverTime: new Date(), office: e.office && { id: e.office.id, name: e.office.name, timezone: tz, ...(zoneForApp(e.office.geofence) || {}) }, shift: e.shift };
+    const now = await this.svc.whereNow(record, e.shift, tz);
+    return { now, onLeave, shiftOver, checkInsMax, checkInsUsed, checkInAgain, date: date.toISOString().slice(0, 10), sessions, returnToConfirm, overtime, detection: resolveDetection(e.office?.detection, e.shift?.detection), record, presence, day, rules, anywhere: e.anywhereAccess, wfhToday: !!wfhReq && rules.wfhRequiresCheckIn, serverTime: new Date(), office: e.office && { id: e.office.id, name: e.office.name, timezone: tz, ...(zoneForApp(e.office.geofence) || {}) }, shift: e.shift };
   }
 
   @Get('calendar')
@@ -167,7 +168,8 @@ export async function calendarFor(prisma: PrismaService, employeeId: string, mon
   const after = (r: (typeof records)[number]) => afterShiftOf(r, r.events, visits.filter(v => +v.date === +r.date), r.adjustments ?? [], rules, zonedTime(r.date.toISOString().slice(0, 10), shiftTimes(emp?.shift).end, tz));
   const parts = (r: (typeof records)[number]) => svc?.partsOf(r, visits.filter(v => +v.date === +r.date), emp?.shift, emp?.office?.timezone || 'Asia/Kolkata', rules.minWorkMinutes) ?? [];
   const live = (await svc?.liveDays(records)) ?? new Map(); // still running: hours up to now
-  return { month: `${y}-${String(m).padStart(2, '0')}`, records: records.map(r0 => { const now = live.get(r0.id), r = now ? { ...r0, ...now } : r0, l = lateBalance(r, rules); return { ...r, live: !!now, lateMadeUp: l.madeUp, lateRemaining: l.remaining, overMinutes: overtimeOf(r, rules).counted, overtime: overtimeOf(r, rules), parts: parts(r), afterShift: now ? now.afterShift : after(r) }; }), holidays, leaves: calendarLeaves(leaves, from, to).map(l => ({ ...l, time: leaveTime(l as any, emp?.shift) })), events };
+  const where = new Map(await Promise.all(svc ? records.filter(r => +r.date >= Date.now() - 2 * 864e5).map(async r => [r.id, await svc.whereNow(r, emp?.shift, tz)] as const) : []));
+  return { month: `${y}-${String(m).padStart(2, '0')}`, records: records.map(r0 => { const now = live.get(r0.id), r = now ? { ...r0, ...now } : r0, l = lateBalance(r, rules); return { ...r, live: !!now, now: where.get(r.id) ?? null, lateMadeUp: l.madeUp, lateRemaining: l.remaining, overMinutes: overtimeOf(r, rules).counted, overtime: overtimeOf(r, rules), parts: parts(r), afterShift: now ? now.afterShift : after(r) }; }), holidays, leaves: calendarLeaves(leaves, from, to).map(l => ({ ...l, time: leaveTime(l as any, emp?.shift) })), events };
 }
 
 
@@ -248,7 +250,7 @@ export class AttendanceController {
       const tz = e.office?.timezone || 'Asia/Kolkata', today_ = workDay(now, tz, e.shift).date, isDay = (x: { date: Date }) => x.date.toISOString().slice(0, 10) === today_;
       const record = e.records.find(isDay) || null;
       const day = record?.checkIn ? await this.svc.dayNumbers({ ...record, employeeId: e.id, events: record.events.map(x => ({ type: x.type, at: x.at, source: x.source, method: x.method })) }) : null;
-      return { id: e.id, name: e.name, employeeCode: e.employeeCode, photoUrl: e.photoUrl, designation: e.designation, office: e.office?.name, department: e.department, shift: e.shift, record, presence: e.presences.find(isDay) || null, day, toCheck: open.find(x => x.employeeId === e.id)?._count ?? 0,
+      return { id: e.id, name: e.name, employeeCode: e.employeeCode, photoUrl: e.photoUrl, designation: e.designation, office: e.office?.name, department: e.department, shift: e.shift, record, presence: e.presences.find(isDay) || null, day, now: await this.svc.whereNow(record && { ...record, employeeId: e.id }, e.shift, tz, now), toCheck: open.find(x => x.employeeId === e.id)?._count ?? 0,
         sessions: record ? await this.svc.sessions({ ...record, employeeId: e.id }, e.shift, tz, now) : [] };
     }));
   }
@@ -419,7 +421,7 @@ export class AttendanceController {
     const tz = e.office?.timezone || 'Asia/Kolkata', { rules } = await loadRules(this.prisma, id);
     const visits = await this.prisma.clientVisit.findMany({ where: { employeeId: id, date: dateOnly(date), status: { in: ['APPROVED', 'PENDING'] } }, orderBy: { fromAt: 'asc' }, select: { id: true, fromAt: true, toAt: true, client: true, status: true } });
     const parts = record?.checkIn ? this.svc.partsOf(record, visits.filter(v => v.status === 'APPROVED'), e.shift, tz, rules.minWorkMinutes) : !record || record.status === 'WORKING' ? await this.svc.notHereYet(id, date) : [];
-    return { date, parts, visits, record, presence, day: record ? await this.svc.dayNumbers(record) : null, sessions: record ? await this.svc.sessions(record, e.shift, e.office?.timezone || 'Asia/Kolkata') : [], shift: e.shift, timezone: e.office?.timezone || 'Asia/Kolkata' };
+    return { date, now: await this.svc.whereNow(record, e.shift, tz), parts, visits, record, presence, day: record ? await this.svc.dayNumbers(record) : null, sessions: record ? await this.svc.sessions(record, e.shift, e.office?.timezone || 'Asia/Kolkata') : [], shift: e.shift, timezone: e.office?.timezone || 'Asia/Kolkata' };
   }
 
   /** Every employee's late time in a month ("YYYY-MM"). */

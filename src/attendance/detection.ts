@@ -1,3 +1,5 @@
+import { visitsAfterCheckOut, visitsBeforeCheckIn } from './rules';
+
 /**
  * Office detection settings. Defaults, then the office's own values, then the shift's. Admin: Office locations / Shifts.
  */
@@ -138,7 +140,46 @@ export function sessionsOf(rec: { checkIn: Date | null; checkOut: Date | null },
     else push(from, rec.checkOut, inEv, rec.checkOut ? co : undefined);
   }
   if (x) push(x.at, null, x, undefined, true);
+  for (const v of [...visitsBeforeCheckIn(rec.checkIn, visits).map(v => ({ ...v, open: false })), ...visitsAfterCheckOut(evs, rec.checkOut, visits, now)]) out.push({ id: null, type: 'VISIT', in: v.from, out: v.open ? null : v.to, minutes: min(v.from, v.to), inSource: 'geofence', inMethod: 'visit', outSource: null, outMethod: null, verify: null, confidence: null, automatic: true, status: v.open ? 'OPEN' : 'CLOSED' });
   return out.sort((a, b) => +a.in - +b.in);
+}
+
+export interface VisitTime { id?: string; client?: string; status?: string; fromAt: Date; toAt: Date; extraTo?: Date | null; extraStatus?: string | null }
+export interface LiveStatus {
+  /** OFFICE, BREAK (by button), VISIT (approved, counts as work), VISIT_WAITING (not approved yet), OUT, EXTRA, CHECKED_OUT */
+  state: 'OFFICE' | 'BREAK' | 'VISIT' | 'VISIT_WAITING' | 'OUT' | 'EXTRA' | 'CHECKED_OUT';
+  since: Date; until: Date | null; client: string | null; visitId: string | null;
+  /** OUT: the visit that was over when this began. OFFICE: they are in although a visit is approved for now. */
+  after: string | null; visitNow: string | null;
+}
+/**
+ * Where someone is right now, worked out from today's events and visits each time it is asked, so it is also right when
+ * the visit was asked for or approved after they left, and when its time is over.
+ */
+export function liveStatus(rec: { checkIn: Date | null; checkOut: Date | null }, events: SessionEvent[], visits: VisitTime[], shiftEnd: Date | null, now = new Date()): LiveStatus | null {
+  if (!rec.checkIn) return null;
+  const evs = [...events].sort((a, b) => +a.at - +b.at), of = (state: LiveStatus['state'], since: Date, more: Partial<LiveStatus> = {}): LiveStatus => ({ state, since, until: null, client: null, visitId: null, after: null, visitNow: null, ...more });
+  const x = evs.filter(e => e.type.startsWith('EXTRA')).at(-1);
+  if (x?.type === 'EXTRA_IN') return of('EXTRA', x.at);
+  // Leaving the office counts from the start of an open run; a button break does not hide that they left.
+  const last = evs.filter(e => e.type === 'BREAK_START' || e.type === 'BREAK_END').at(-1), out = last?.type === 'BREAK_START' ? last : null;
+  if (rec.checkOut) { // left after the shift, or checked out first, and a visit is on now
+    const v = visits.filter(v => ['APPROVED', 'PENDING', undefined].includes(v.status) && +v.fromAt <= +now && +now < +v.toAt).sort((a, b) => +(a.status === 'PENDING') - +(b.status === 'PENDING'))[0];
+    if (v && !(out?.source === 'geofence')) return of(v.status === 'PENDING' ? 'VISIT_WAITING' : 'VISIT', new Date(Math.max(+rec.checkOut, +v.fromAt)), { until: v.toAt, client: v.client ?? null, visitId: v.id ?? null });
+  }
+  if (rec.checkOut && !(out?.source === 'geofence' && shiftEnd && +now < +shiftEnd)) return of('CHECKED_OUT', rec.checkOut);
+  const open = visits.filter(v => ['APPROVED', 'PENDING', undefined].includes(v.status)), at = (v: VisitTime, to = v.toAt) => +v.fromAt <= +now && +now < +to;
+  if (!out) { const v = open.find(v => v.status !== 'PENDING' && at(v)); return of('OFFICE', last?.at ?? rec.checkIn, { visitNow: v?.client ?? null }); }
+  if (out.source !== 'geofence') return of('BREAK', out.at);
+  const start = (v: VisitTime) => new Date(Math.max(+out.at, +v.fromAt)), info = (v: VisitTime, until: Date) => ({ until, client: v.client ?? null, visitId: v.id ?? null });
+  const ok = open.find(v => v.status !== 'PENDING' && at(v));
+  if (ok) return of('VISIT', start(ok), info(ok, ok.toAt));
+  const ask = open.find(v => v.status === 'PENDING' && at(v));
+  if (ask) return of('VISIT_WAITING', start(ask), info(ask, ask.toAt));
+  const more = open.find(v => v.extraStatus === 'PENDING' && v.extraTo && at(v, v.extraTo));
+  if (more) return of('VISIT_WAITING', new Date(Math.max(+out.at, +more.toAt)), info(more, more.extraTo!));
+  const done = open.filter(v => v.status !== 'PENDING' && +v.toAt > +out.at && +v.toAt <= +now).sort((a, b) => +b.toAt - +a.toAt)[0];
+  return of('OUT', done ? done.toAt : out.at, { after: done?.client ?? null });
 }
 
 export interface DayVisit { id: string; client: string; fromAt: Date; toAt: Date; plannedTo: Date | null; extraTo: Date | null; extraStatus: string | null; extraReason: string | null; extraNote: string | null }
