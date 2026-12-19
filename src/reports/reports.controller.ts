@@ -67,23 +67,25 @@ export class ReportsController {
       companyRules(this.prisma),
     ]);
     const today = localParts(new Date(), 'Asia/Kolkata').date, lopFromShortage = (await this.prisma.setting.findUnique({ where: { key: 'lopFromShortage' } }))?.value !== false;
+    const live = await this.att.liveDays(emps.flatMap(e => e.records)); // still running today: hours up to now
     const rows: any[] = [];
     const employees = emps.filter(e => e.active || e.records.length).map(e => {
       const { rules } = resolveRules(e.shift, company, e.attendanceRules), mine = visits.filter(v => v.employeeId === e.id);
-      const t = { id: e.id, name: e.name, employeeCode: e.employeeCode, records: e.records.length, worked: 0, late: 0, halfDay: 0, absent: 0, leave: 0, visits: mine.length, visitMinutes: 0, workMinutes: 0, lopMinutes: 0, extraMinutes: 0, afterShift: withDays ? 0 : null as number | null };
-      for (const r of e.records) {
+      const t = { id: e.id, name: e.name, employeeCode: e.employeeCode, records: e.records.length, worked: 0, late: 0, halfDay: 0, absent: 0, leave: 0, visits: mine.length, visitApproved: mine.reduce((n, v) => n + Math.round((+v.toAt - +v.fromAt) / 60e3), 0), visitMinutes: 0, workMinutes: 0, lopMinutes: 0, extraMinutes: 0, extraPending: 0, afterShift: withDays ? 0 : null as number | null };
+      for (const r0 of e.records) {
+        const run = live.get(r0.id), r = run ? { ...r0, ...run } : r0;
         const x = ledgerDay({ date: r.date.toISOString().slice(0, 10), today, startedOn: '', kind: 'WORKDAY', leaveHalf: r.leaveHalf, leaveWeight: r.leaveWeight, rec: r, rules, lopFromShortage }), missing = r.checkIn ? x.lop : 0, extra = { counted: x.extra, status: x.approval };
-        if (r.checkIn) t.worked++;
+        if (r.checkIn || r.workMinutes > 0) t.worked++; // also a day marked as worked by the admin
         if (r.status === 'LATE') t.late++; if (r.status === 'HALF_DAY') t.halfDay++;
         if (r.status === 'ABSENT') t.absent += 1 - leavePart(r);
         t.leave += r.leaveUsed ?? (r.status === 'LEAVE' ? 1 : leavePart(r));
-        t.workMinutes += r.workMinutes; t.visitMinutes += r.visitMinutes; t.lopMinutes += missing; t.extraMinutes += extra.counted;
+        t.workMinutes += r.workMinutes; t.visitMinutes += r.visitMinutes; t.lopMinutes += missing; t.extraMinutes += extra.counted; t.extraPending += x.extraPending;
         const went = mine.filter(v => +v.date === +r.date), tz = e.office?.timezone || 'Asia/Kolkata';
-        const after = withDays ? afterShiftOf(r, r.events, went, r.adjustments, rules, zonedTime(r.date.toISOString().slice(0, 10), shiftTimes(e.shift).end, tz)) : 0;
+        const after = run && withDays ? run.afterShift : withDays ? afterShiftOf(r, r.events, went, r.adjustments, rules, zonedTime(r.date.toISOString().slice(0, 10), shiftTimes(e.shift).end, tz)) : 0;
         if (t.afterShift != null) t.afterShift += after;
         const end = r.needMinutes === 0 ? null : zonedTime(r.date.toISOString().slice(0, 10), shiftTimes(e.shift).end, tz), grace = e.shift?.exitDelayMinutes ?? 15;
         const dayVisits = withDays && went.length ? visitsOfDay(sessionsOf(r, r.events, end, grace, new Date(), went), went, end, grace, missing) : [];
-        if (withDays) rows.push({ visits: dayVisits, overMinutes: dayVisits.reduce((t, v) => t + v.over, 0), afterShift: after, id: r.id, date: r.date, employeeId: e.id, name: e.name, employeeCode: e.employeeCode, status: r.status, leaveHalf: r.leaveHalf, leaveFrom: r.leaveFrom, leaveTo: r.leaveTo, time: r.leaveHalf ? leaveTime({ half: r.leaveHalf, leaveFrom: r.leaveFrom, leaveTo: r.leaveTo }, e.shift) : null, leaveUsed: r.leaveUsed, leaveWeight: r.leaveWeight, leaveDeduct: r.leaveDeduct, checkIn: r.checkIn, checkOut: r.checkOut, workMinutes: r.workMinutes, officeMinutes: Math.max(0, r.workMinutes - r.visitMinutes), visitMinutes: r.visitMinutes, lopMinutes: missing, extraMinutes: extra.counted, extraStatus: extra.status,
+        if (withDays) rows.push({ visits: dayVisits, overMinutes: dayVisits.reduce((t, v) => t + v.over, 0), afterShift: after, id: r.id, date: r.date, employeeId: e.id, name: e.name, employeeCode: e.employeeCode, status: r.status, leaveHalf: r.leaveHalf, leaveFrom: r.leaveFrom, leaveTo: r.leaveTo, time: r.leaveHalf ? leaveTime({ half: r.leaveHalf, leaveFrom: r.leaveFrom, leaveTo: r.leaveTo }, e.shift) : null, leaveUsed: r.leaveUsed, leaveWeight: r.leaveWeight, leaveDeduct: r.leaveDeduct, checkIn: r.checkIn, checkOut: r.checkOut, workMinutes: r.workMinutes, officeMinutes: Math.max(0, r.workMinutes - r.visitMinutes), visitMinutes: r.visitMinutes, lopMinutes: missing, extraMinutes: extra.counted, extraPending: x.extraPending, extraStatus: extra.status, live: !!run,
           parts: this.att.partsOf(r, went, e.shift, tz, rules.minWorkMinutes) });
       }
       return t;

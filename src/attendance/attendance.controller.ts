@@ -95,7 +95,7 @@ export class MyAttendanceController {
     if (isNaN(+at)) throw new BadRequestException('Invalid time');
     const num = (v: any) => (v == null || v === '' || isNaN(+v) ? undefined : +v);
     return this.svc.zone(u.id, { at, latitude: num(b.latitude), longitude: num(b.longitude), inside: typeof b.inside === 'boolean' ? b.inside : undefined, offline, clientId: typeof b.clientId === 'string' ? b.clientId.slice(0, 100) : undefined,
-      bssid: typeof b.bssid === 'string' ? b.bssid.slice(0, 32) : undefined, ip: offline ? null : clientIp(req), accuracyM: num(b.accuracyM), mocked: b.mocked === true });
+      bssid: typeof b.bssid === 'string' ? b.bssid.slice(0, 32) : undefined, ip: offline ? null : clientIp(req), accuracyM: num(b.accuracyM), mocked: b.mocked === true, wifiOnly: b.wifiOnly === true });
   }
 
   /** Is this phone on the office WiFi right now? The web app cannot read WiFi, so the server checks the internet IP. */
@@ -166,7 +166,8 @@ export async function calendarFor(prisma: PrismaService, employeeId: string, mon
   const tz = emp?.office?.timezone || 'Asia/Kolkata';
   const after = (r: (typeof records)[number]) => afterShiftOf(r, r.events, visits.filter(v => +v.date === +r.date), r.adjustments ?? [], rules, zonedTime(r.date.toISOString().slice(0, 10), shiftTimes(emp?.shift).end, tz));
   const parts = (r: (typeof records)[number]) => svc?.partsOf(r, visits.filter(v => +v.date === +r.date), emp?.shift, emp?.office?.timezone || 'Asia/Kolkata', rules.minWorkMinutes) ?? [];
-  return { month: `${y}-${String(m).padStart(2, '0')}`, records: records.map(r => { const l = lateBalance(r, rules); return { ...r, lateMadeUp: l.madeUp, lateRemaining: l.remaining, overMinutes: overtimeOf(r, rules).counted, overtime: overtimeOf(r, rules), parts: parts(r), afterShift: after(r) }; }), holidays, leaves: calendarLeaves(leaves, from, to).map(l => ({ ...l, time: leaveTime(l as any, emp?.shift) })), events };
+  const live = (await svc?.liveDays(records)) ?? new Map(); // still running: hours up to now
+  return { month: `${y}-${String(m).padStart(2, '0')}`, records: records.map(r0 => { const now = live.get(r0.id), r = now ? { ...r0, ...now } : r0, l = lateBalance(r, rules); return { ...r, live: !!now, lateMadeUp: l.madeUp, lateRemaining: l.remaining, overMinutes: overtimeOf(r, rules).counted, overtime: overtimeOf(r, rules), parts: parts(r), afterShift: now ? now.afterShift : after(r) }; }), holidays, leaves: calendarLeaves(leaves, from, to).map(l => ({ ...l, time: leaveTime(l as any, emp?.shift) })), events };
 }
 
 
@@ -415,7 +416,10 @@ export class AttendanceController {
     const record = await this.prisma.attendanceRecord.findUnique({ where: { employeeId_date: { employeeId: id, date: dateOnly(date) } }, include: { events: { orderBy: { at: 'asc' }, select: { id: true, type: true, at: true, source: true, method: true, verify: true, confidence: true, confirmedAt: true } }, adjustments: { orderBy: { fromAt: 'asc' } } } });
     // When the phone reached / left the office area that day (before check-in), shown as a placeholder.
     const presence = await this.prisma.presence.findUnique({ where: { employeeId_date: { employeeId: id, date: dateOnly(date) } }, select: { stage: true, arrivedAt: true, leftAt: true } });
-    return { date, record, presence, day: record ? await this.svc.dayNumbers(record) : null, sessions: record ? await this.svc.sessions(record, e.shift, e.office?.timezone || 'Asia/Kolkata') : [], shift: e.shift, timezone: e.office?.timezone || 'Asia/Kolkata' };
+    const tz = e.office?.timezone || 'Asia/Kolkata', { rules } = await loadRules(this.prisma, id);
+    const visits = await this.prisma.clientVisit.findMany({ where: { employeeId: id, date: dateOnly(date), status: 'APPROVED' }, select: { fromAt: true, toAt: true, client: true } });
+    const parts = record?.checkIn ? this.svc.partsOf(record, visits, e.shift, tz, rules.minWorkMinutes) : !record || record.status === 'WORKING' ? await this.svc.notHereYet(id, date) : [];
+    return { date, parts, visits, record, presence, day: record ? await this.svc.dayNumbers(record) : null, sessions: record ? await this.svc.sessions(record, e.shift, e.office?.timezone || 'Asia/Kolkata') : [], shift: e.shift, timezone: e.office?.timezone || 'Asia/Kolkata' };
   }
 
   /** Every employee's late time in a month ("YYYY-MM"). */

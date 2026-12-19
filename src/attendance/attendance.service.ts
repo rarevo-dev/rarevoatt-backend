@@ -11,7 +11,7 @@ import { inZone, outsideBy } from '../common/zone';
 import { normBssid, wifiMatch } from '../common/wifi';
 import { LeaveService } from '../leave/leave.service';
 import { audit } from '../common/audit';
-import { confidenceOf, dayParts, resolveDetection, sessionsOf } from './detection';
+import { breaksOf, confidenceOf, dayParts, resolveDetection, sessionsOf } from './detection';
 import { afterShiftOf, computeDay, forDay, leavePart, leaveSpan, loadRules, overFullDay, Rules, workingSpan } from './rules';
 
 /** 80 -> "1h 20m", 45 -> "45 min" */
@@ -31,7 +31,7 @@ export interface PunchInput {
 }
 
 export type PresenceStage = 'ARRIVED' | 'VERIFYING' | 'CANCELLED' | 'LEFT';
-export interface ZoneInput { at: Date; latitude?: number; longitude?: number; inside?: boolean; offline?: boolean; clientId?: string; bssid?: string; ip?: string | null; accuracyM?: number; mocked?: boolean; /** already waited for (confirmPending) */ confirmed?: 'sure' | 'unsure' }
+export interface ZoneInput { at: Date; latitude?: number; longitude?: number; inside?: boolean; offline?: boolean; clientId?: string; bssid?: string; ip?: string | null; accuracyM?: number; mocked?: boolean; /** only the WiFi: no GPS fix indoors */ wifiOnly?: boolean; /** already waited for (confirmPending) */ confirmed?: 'sure' | 'unsure' }
 export interface PresenceInput { stage: PresenceStage; at: Date; latitude?: number; longitude?: number; method?: 'selfie' | 'biometric'; offline?: boolean }
 
 /** Max age of an offline punch/arrival the server still accepts. */
@@ -91,16 +91,44 @@ export class AttendanceService implements OnApplicationBootstrap {
   }
 
   /** One day in parts (worked, client visit, additional, leave, missing), for records and calendars. */
-  partsOf(rec: { date: Date; checkIn: Date | null; checkOut: Date | null; workMinutes: number; status?: string; leaveHalf?: string | null; leaveWeight?: number | null; leaveFrom?: string | null; leaveTo?: string | null; needMinutes?: number | null; events: any[] }, visits: { fromAt: Date; toAt: Date }[], shift: any, tz: string, minWorkMinutes: number, now = new Date()) {
+  partsOf(rec: { date: Date; checkIn: Date | null; checkOut: Date | null; workMinutes: number; leaveUsed?: number | null; status?: string; leaveHalf?: string | null; leaveWeight?: number | null; leaveFrom?: string | null; leaveTo?: string | null; needMinutes?: number | null; events: any[] }, visits: { fromAt: Date; toAt: Date }[], shift: any, tz: string, minWorkMinutes: number, now = new Date()) {
     if (!rec.checkIn) return [];
     // Weekly off / holiday: no shift to fill, so nothing can be missing.
     if (rec.needMinutes === 0) return dayParts(sessionsOf(rec, rec.events, null, shift?.exitDelayMinutes ?? 15, now, visits), { start: rec.checkIn, end: rec.checkIn }, { short: false, graceMinutes: 10 });
     const day = rec.date.toISOString().slice(0, 10), t = shiftTimes(shift), at = (m: number) => zonedTime(day, m, tz), span = workingSpan(t, rec), off = leaveSpan(t, rec);
     const ss = sessionsOf(rec, rec.events, at(t.end), shift?.exitDelayMinutes ?? 15, now, visits);
     return dayParts(ss, { start: at(span.start), end: at(span.end) }, {
+      late: rec.leaveUsed == null, breaks: breaksOf(rec.events, rec.checkOut || now),
       leave: off && { from: at(off.start), to: at(off.end) },
       short: !!rec.checkOut && ['LATE', 'HALF_DAY'].includes(rec.status || '') && rec.workMinutes < forDay({ minWorkMinutes }, rec).minWorkMinutes, graceMinutes: Math.max(shift?.graceMinutes ?? 10, 10), until: now,
     });
+  }
+
+  /** Today, the shift has started and they have not come: late from the shift start until now. */
+  async notHereYet(employeeId: string, day: string, now = new Date()) {
+    const e = await this.employee(employeeId), tz = e.office?.timezone || 'Asia/Kolkata', l = workDay(now, tz, e.shift), date = dateOnly(day);
+    if (l.date !== day || e.anywhereAccess || !(await this.needOn(employeeId, date, 480)) || (await this.fullLeave(employeeId, date)) || (await this.wfhOn(employeeId, date))) return [];
+    if (e.joinedAt && localParts(e.joinedAt, tz).date > day) return [];
+    const { start, end } = workingSpan(shiftTimes(e.shift), await this.partLeave(employeeId, date)), to = Math.min(l.minutes, end);
+    return to - start > (e.shift?.graceMinutes ?? 10) ? [{ kind: 'LATE' as const, from: zonedTime(day, start, tz), to: zonedTime(day, to, tz), minutes: to - start }] : [];
+  }
+
+  /**
+   * Days still running: checked in and not out, or additional hours going on. Their stored hours are from the last event,
+   * so reports count them again up to now. Only the current working day: an old day without check-out is not guessed.
+   */
+  async liveDays(recs: { id: string; employeeId: string; date: Date; checkIn: Date | null; checkOut: Date | null; needMinutes?: number | null }[], now = new Date()) {
+    const out = new Map<string, { workMinutes: number; breakMinutes: number; visitMinutes: number; extraMinutes: number; afterShift: number }>();
+    const near = recs.filter(r => r.checkIn && +r.date >= +now - 2 * 864e5);
+    await Promise.all(near.map(async r => {
+      const events = await this.prisma.attendanceEvent.findMany({ where: { recordId: r.id }, orderBy: { at: 'asc' }, select: { type: true, at: true, source: true, method: true } });
+      if (r.checkOut && events.filter(x => x.type.startsWith('EXTRA')).at(-1)?.type !== 'EXTRA_IN') return;
+      const e = await this.employee(r.employeeId);
+      if (workDay(now, e.office?.timezone || 'Asia/Kolkata', e.shift).date !== r.date.toISOString().slice(0, 10)) return;
+      const d = await this.dayNumbers({ ...r, events }, now);
+      if (d) out.set(r.id, { workMinutes: d.workMinutes, breakMinutes: d.breakMinutes, visitMinutes: d.visitMinutes, extraMinutes: d.extraMinutes, afterShift: d.afterShift });
+    }));
+    return out;
   }
 
   /** Minutes a day needs: 0 on a weekly off or holiday, half with half-day leave, else the shift's full day. */
@@ -699,9 +727,10 @@ export class AttendanceService implements OnApplicationBootstrap {
     // Too inexact to prove leaving (indoors, tunnels): change nothing, the next report decides.
     if (leaving && out != null && inp.accuracyM != null && inp.accuracyM > det.maxAccuracyM && out <= inp.accuracyM) return { action: 'uncertain', retryMinutes: det.retryMinutes };
     if (onWifi && out != null && out > 500 && inp.accuracyM != null && inp.accuracyM <= 100) await this.flag(employeeId, date, 'SIGNALS_CONFLICT', `Office WiFi at ${clock(inp.at)} but GPS ${Math.round(out)} m away.`);
+    if (!hasLoc && !onWifi && inp.inside === undefined) return { action: 'none' }; // some other WiFi, no GPS: says nothing about where they are
     const rec = await this.prisma.attendanceRecord.findUnique({ where: { employeeId_date: { employeeId, date } }, include: { events: { orderBy: { at: 'asc' } } } });
     if (!rec?.checkIn) {
-      if (insideNow || leaving) await this.presence(employeeId, { stage: insideNow ? 'ARRIVED' : 'LEFT', at: inp.at, latitude: inp.latitude, longitude: inp.longitude, offline: inp.offline });
+      if (insideNow || leaving) await this.presence(employeeId, { stage: insideNow ? 'ARRIVED' : 'LEFT', at: inp.at, latitude: inp.latitude ?? (onWifi ? geo.latitude : undefined), longitude: inp.longitude ?? (onWifi ? geo.longitude : undefined), offline: inp.offline }); // on the office WiFi = at the office
       return { action: 'presence' };
     }
     if (rec.wfh) return { action: 'wfh' }; // working from home: the office area does not matter today
@@ -755,7 +784,7 @@ export class AttendanceService implements OnApplicationBootstrap {
     }
     // Coming back asks for fingerprint / face again (app versions that can show it). The time counts either way.
     const outSince = onBreak ? lastBreak!.at : rec.checkOut;
-    const askReturn = det.reverifyOnReturn && inp.accuracyM != null && !!outSince && +inp.at - +outSince >= (e.shift?.exitDelayMinutes ?? 15) * 60e3;
+    const askReturn = det.reverifyOnReturn && (inp.accuracyM != null || inp.wifiOnly) && !!outSince && +inp.at - +outSince >= (e.shift?.exitDelayMinutes ?? 15) * 60e3;
     const time = new Intl.DateTimeFormat('en-IN', { timeZone: tz, hour: '2-digit', minute: '2-digit' }).format(inp.at);
     const loc = { latitude: inp.latitude, longitude: inp.longitude, distanceM: hasLoc ? haversineM(inp.latitude!, inp.longitude!, geo.latitude, geo.longitude) : null };
     const add = (type: EventType, method: string) => this.prisma.attendanceEvent.create({ data: { recordId: rec.id, employeeId, type, at: inp.at, ...loc, accuracyM: inp.accuracyM, confidence, verify: askReturn && (type === 'BREAK_END' || type === 'EXTRA_IN') ? VerifyStatus.UNVERIFIED : VerifyStatus.VERIFIED, source: 'geofence', method, clientId: inp.clientId, offline: !!inp.offline } });
@@ -773,7 +802,7 @@ export class AttendanceService implements OnApplicationBootstrap {
         await this.notify.toAdmins('zone_left', visit ? `${e.name} left for a client visit` : `${e.name} left the office during the shift`,
           visit ? `${e.employeeCode} left at ${time} for ${visit.client}${visit.status === 'PENDING' ? ' (visit not approved yet)' : ''}.` : `${e.employeeCode} left the office area at ${time}. Counted as a break until they come back.`);
         const asOut = (await loadRules(this.prisma, employeeId)).rules.exitIsCheckout;
-        await this.notify.toEmployee(employeeId, 'auto_break', visit ? 'Client visit started' : asOut ? `Checked out at ${time}` : 'Break started automatically', visit ? `You left the office at ${time} for ${visit.client}.` : asOut ? `You left the office at ${time}. Coming back checks you in again automatically, no fingerprint needed.` : `You left the office at ${time}. This time counts as a break until you are back.`);
+        await this.notify.toEmployee(employeeId, 'auto_break', visit ? 'Client visit started' : asOut ? `Checked out at ${time}` : 'Break started automatically', visit ? `You left the office at ${time} for ${visit.client}.` : asOut ? `You left the office at ${time}. Coming back checks you in again automatically.` : `You left the office at ${time}. This time counts as a break until you are back.`);
         emit('BREAK_START');
         // Too many exits today: tell the admins once, when the limit is first passed.
         const { rules } = await loadRules(this.prisma, employeeId);
@@ -800,7 +829,7 @@ export class AttendanceService implements OnApplicationBootstrap {
       action = 'break_end';
       const mins = Math.round((+inp.at - +rec.checkOut) / 60000);
       await this.notify.toAdmins('zone_back', `${e.name} is back in the office`, `${e.employeeCode} came back at ${time}, ${mins} min after checking out. Checked in again automatically.`);
-      await this.notify.toEmployee(employeeId, 'auto_break_end', `Checked in again at ${time}`, `Welcome back. You were out ${mins} min (not counted as work). No fingerprint needed.`);
+      await this.notify.toEmployee(employeeId, 'auto_break_end', `Checked in again at ${time}`, `Welcome back. You were out ${mins} min (not counted as work).`);
       emit('BREAK_END');
     } else if (insideNow && !inExtra && afterEnd && local.minutes < (await this.extraEnd(rec)) && (await this.leave.setting('extraHoursEnabled', true))) {
       await add('EXTRA_IN', 'auto');

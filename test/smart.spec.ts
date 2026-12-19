@@ -168,6 +168,39 @@ const kinds = (x: any) => x.S.flags.map((f: any) => f.kind).sort();
   // Came back in the evening and made it up: nothing is loss of pay.
   await x.go('18:30', IN); await x.go('22:30', FAR); assert.equal(x.S.r.workMinutes, 480); assert.deepEqual(x.parts(t('23:00')), [['WORK', 180], ['VISIT', 60], ['OUT', 240], ['EXTRA', 240]]);
 
+  // 5 h client visit (13-18) approved, away only 1 h. Back in the office on its WiFi without any GPS: the visit ends there,
+  // checked in again with the popup; 1 h counts as client visit and the rest as office work.
+  const WIFI = { bssid: 'aa:bb:cc:dd:ee:ff', latitude: undefined, longitude: undefined, accuracyM: undefined, wifiOnly: true };
+  x = setup({ wifi: true, visits: [['13:00', '18:00']] }); await x.go('13:00', FAR);
+  assert.equal(await x.go('13:40', WIFI, { ...WIFI, bssid: '11:22:33:44:55:66' }), 'none'); assert.equal(x.S.p.zoneInside, false); assert.equal(+x.S.p.zoneAt, +t('13:00')); // the client's WiFi says nothing
+  assert.equal(await x.go('14:00', WIFI, WIFI), 'break_end'); assert.ok(x.S.sent.includes('verify_return'));
+  assert.deepEqual(x.parts(t('15:00')), [['WORK', 180], ['VISIT', 60], ['WORK', 60]]);
+  // First arrival of the day on the office WiFi without GPS: the arrival time counts as check-in.
+  const first = setup({ rec: null, wifi: true }); assert.equal(await first.go('09:55', WIFI, WIFI), 'presence'); assert.equal(+first.S.p.arrivedAt, +t('09:55')); assert.ok(first.S.p.distanceM != null && first.S.p.distanceM < 1);
+  await first.svc.punch('e1', { type: 'CHECK_IN', method: 'biometric', at: t('10:20'), ...IN } as any); assert.equal(+first.S.r.checkIn, +t('09:55')); assert.equal(first.S.r.lateMinutes, 0);
+  // After the shift the WiFi alone keeps them in the office: extra time goes on, and counts live up to now.
+  assert.equal(await x.go('18:10', WIFI, WIFI), 'none'); assert.equal(await x.svc.autoClose(t('18:15')), 0);
+  assert.equal(await x.go('18:55', WIFI, WIFI), 'none'); assert.equal(await x.svc.autoClose(t('19:00')), 0);
+  const run: any = (await x.svc.liveDays([x.S.r], t('19:00'))).get('r1'); assert.deepEqual([run.workMinutes, run.afterShift, run.visitMinutes], [540, 60, 60]);
+  assert.equal((await x.svc.liveDays([x.S.r], t('09:00', 1))).size, 0); // the next day nothing is guessed
+  assert.equal(await x.go('19:30', FAR), 'checked_out'); assert.deepEqual([x.S.r.workMinutes, x.S.r.visitMinutes], [570, 60]); assert.deepEqual(x.parts(t('23:00')), [['WORK', 180], ['VISIT', 60], ['WORK', 240], ['EXTRA', 90]]);
+  assert.equal((await x.svc.liveDays([x.S.r], t('20:00'))).size, 0); // finished
+  // Not seen on the office WiFi any more (home WiFi instead): closed at the last time they were seen.
+  x = setup({ wifi: true }); await x.go('18:20', WIFI, WIFI); await x.go('18:40', WIFI, { ...WIFI, bssid: '11:22:33:44:55:66' }); assert.equal(await x.svc.autoClose(t('19:00')), 1); assert.equal(+x.S.r.checkOut, +t('18:20'));
+  // Came back after check-out in the evening, still there: the running extra time is in the total.
+  x = setup({ wifi: true }); await x.go('18:05', FAR); assert.equal(await x.go('19:00', WIFI, WIFI), 'extra_start'); const ev: any = (await x.svc.liveDays([x.S.r], t('19:20'))).get('r1'); assert.deepEqual([ev.workMinutes, ev.extraMinutes, ev.afterShift], [505, 20, 25]);
+
+  // Came late (10:30), a break by button, and out of the office: each has its own colour. Late stays late also on a short day.
+  x = setup({ rec: { checkIn: t('10:30'), lateMinutes: 30 } });
+  x.S.r.events = [{ id: 'c', type: 'CHECK_IN', at: t('10:30'), source: 'app' }, { id: 'b1', type: 'BREAK_START', at: t('13:00'), source: 'app' }, { id: 'b2', type: 'BREAK_END', at: t('13:30'), source: 'app' }];
+  assert.deepEqual(x.parts(t('14:00')), [['LATE', 30], ['WORK', 150], ['BREAK', 30], ['WORK', 30]]);
+  await x.go('15:00', FAR); await x.go('16:00', IN); await x.go('18:00', FAR); x.S.r.status = 'LATE';
+  assert.deepEqual(x.parts(t('23:00')), [['LATE', 30], ['WORK', 150], ['BREAK', 30], ['WORK', 90], ['LOP', 60], ['WORK', 120]]);
+  // Not here yet: late until now, at most until the shift end; nothing in the allowed minutes, on leave, or for another day.
+  x = setup({ rec: null }); const late = async (now: Date) => (await x.svc.notHereYet('e1', DAY, now)).map(p => p.minutes);
+  assert.deepEqual([await late(t('10:05')), await late(t('11:15')), await late(t('20:00')), await late(t('11:00', 1))], [[], [75], [480], []]);
+  x = setup({ rec: null, leave: true }); assert.deepEqual(await late(t('11:15')), []);
+
   // Half-day leave: 4 h are a full day. First half off: 14:00 is on time, 14:30 is 30 min late. Second half off: may leave at 14:00.
   const half = async (h: string, arrive: string) => { const m = setup({ rec: null, half: h }); m.S.p = { id: 'p1', employeeId: 'e1', date: new Date(DAY + 'T00:00:00Z'), stage: 'ARRIVED', arrivedAt: t(arrive), distanceM: 20, employee: (await (m.svc as any).prisma.employee.findUnique()) }; await m.svc.punch('e1', { type: 'CHECK_IN', method: 'biometric', at: new Date(+t(arrive) + 60e3), ...IN } as any); return m; };
   x = await half('FIRST', '14:00'); assert.equal(x.S.r.lateMinutes, 0); await x.go('18:00', FAR);

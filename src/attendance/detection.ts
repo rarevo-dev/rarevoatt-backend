@@ -44,24 +44,50 @@ export function confidenceOf(s: { inside: boolean; outM: number | null; accuracy
 export interface SessionEvent { id?: string; type: string; at: Date; source?: string | null; method?: string | null; verify?: string | null; confidence?: string | null }
 export interface Session { id: string | null; type: 'NORMAL' | 'ADDITIONAL' | 'VISIT'; in: Date; out: Date | null; minutes: number; inSource: string | null; inMethod: string | null; outSource: string | null; outMethod: string | null; verify: string | null; confidence: string | null; automatic: boolean; status: 'OPEN' | 'CLOSED' }
 
-export interface DayPart { kind: 'WORK' | 'VISIT' | 'EXTRA' | 'LEAVE' | 'OUT' | 'LOP'; from: Date; to: Date; minutes: number }
+export interface DayPart { kind: 'WORK' | 'VISIT' | 'EXTRA' | 'LEAVE' | 'OUT' | 'LOP' | 'LATE' | 'BREAK'; from: Date; to: Date; minutes: number }
 /**
  * The day from shift start to end in one line: worked, client visit, additional time, half-day leave, and the time
  * missing in between. Missing time is loss of pay (LOP) once the day is finished below its full hours; otherwise it is
- * just time out. Gaps up to `graceMinutes` are left out.
+ * just time out. The time from the shift start until they came is LATE. `breaks` (by button) are cut out of the work.
+ * Gaps up to `graceMinutes` are left out.
  */
-export function dayParts(sessions: Session[], shift: { start: Date; end: Date }, o: { leave?: { from: Date; to: Date } | null; short: boolean; graceMinutes: number; until?: Date }): DayPart[] {
+export function dayParts(sessions: Session[], shift: { start: Date; end: Date }, o: { leave?: { from: Date; to: Date } | null; short: boolean; graceMinutes: number; until?: Date; late?: boolean; breaks?: { from: Date; to: Date }[] }): DayPart[] {
   const min = (a: Date, b: Date) => Math.round((+b - +a) / 60e3), KIND = { NORMAL: 'WORK', VISIT: 'VISIT', ADDITIONAL: 'EXTRA' } as const;
-  const list: DayPart[] = sessions.map(s => ({ kind: KIND[s.type], from: s.in, to: s.out || new Date(+s.in + s.minutes * 60e3), minutes: s.minutes }));
+  const list: DayPart[] = sessions.flatMap(s => {
+    const p: DayPart = { kind: KIND[s.type], from: s.in, to: s.out || new Date(+s.in + s.minutes * 60e3), minutes: s.minutes }, out: DayPart[] = [];
+    let from = +p.from;
+    for (const b of p.kind === 'VISIT' ? [] : o.breaks || []) {
+      const a = Math.max(from, +b.from), z = Math.min(+p.to, +b.to);
+      if (z - a < 60e3) continue;
+      if (a > from) out.push({ ...p, from: new Date(from), to: new Date(a), minutes: min(new Date(from), new Date(a)) });
+      out.push({ kind: 'BREAK', from: new Date(a), to: new Date(z), minutes: min(new Date(a), new Date(z)) });
+      from = z;
+    }
+    if (!out.length) return [p];
+    if (+p.to > from) out.push({ ...p, from: new Date(from), minutes: min(new Date(from), p.to) });
+    return out;
+  });
   if (!list.length) return [];
   if (o.leave) list.push({ kind: 'LEAVE', from: o.leave.from, to: o.leave.to, minutes: min(o.leave.from, o.leave.to) });
   list.sort((a, b) => +a.from - +b.from);
   const end = o.until && +o.until < +shift.end ? o.until : shift.end, gaps: DayPart[] = [];
   let at = +shift.start;
-  const gap = (to: number) => { const a = new Date(at), b = new Date(Math.min(to, +end)); if (min(a, b) > o.graceMinutes) gaps.push({ kind: o.short ? 'LOP' : 'OUT', from: a, to: b, minutes: min(a, b) }); };
-  for (const p of list) { if (+p.from > at) gap(+p.from); at = Math.max(at, +p.to); }
+  const gap = (to: number, first = false) => { const a = new Date(at), b = new Date(Math.min(to, +end)); if (min(a, b) > o.graceMinutes) gaps.push({ kind: first && o.late ? 'LATE' : o.short ? 'LOP' : 'OUT', from: a, to: b, minutes: min(a, b) }); };
+  for (const p of list) { if (+p.from > at) gap(+p.from, at === +shift.start); at = Math.max(at, +p.to); }
   gap(+end);
   return [...list, ...gaps].sort((a, b) => +a.from - +b.from);
+}
+
+/** Breaks started by the button (leaving the office is not one of them), up to `end` when still running. */
+export function breaksOf(events: SessionEvent[], end: Date) {
+  const out: { from: Date; to: Date }[] = [];
+  let on: SessionEvent | null = null;
+  for (const e of [...events].sort((a, b) => +a.at - +b.at)) {
+    if (e.type === 'BREAK_START' && !on) on = e;
+    else if (e.type === 'BREAK_END' && on) { if (on.source !== 'geofence') out.push({ from: on.at, to: e.at }); on = null; }
+  }
+  if (on && on.source !== 'geofence' && +end > +on.at) out.push({ from: on.at, to: end });
+  return out;
 }
 
 /**
