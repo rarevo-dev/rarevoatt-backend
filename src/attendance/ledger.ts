@@ -15,10 +15,10 @@ export interface LedgerRecord {
   leaveHalf?: string | null; leaveWeight?: number | null; leaveUsed?: number | null; needMinutes?: number | null; arrivalLateMin?: number | null; leaveDeduct?: string | null; overtimeStatus?: string | null; overtimeDecidedMin?: number | null;
 }
 export type DayKind = 'WORKDAY' | 'OFF' | 'HOLIDAY' | 'LEAVE' | 'WFH';
-export interface DayInput { date: string; today: string; startedOn: string; kind: DayKind; leaveLop?: boolean; leaveHalf?: string | null; leaveWeight?: number | null; halfLop?: boolean; afterShift?: number; rec: LedgerRecord | null; uncertain?: boolean; rules: Rules; lopFromShortage: boolean }
+export interface DayInput { date: string; today: string; startedOn: string; kind: DayKind; leaveLop?: boolean; leaveHalf?: string | null; leaveWeight?: number | null; halfLop?: boolean; afterShift?: number; beforeShift?: number; rec: LedgerRecord | null; uncertain?: boolean; rules: Rules; lopFromShortage: boolean }
 export interface LedgerDay {
   date: string; kind: DayKind; status: string; state: 'DONE' | 'OPEN' | 'INCOMPLETE' | 'NONE'; leaveHalf: string | null; checkIn: Date | null; checkOut: Date | null;
-  scheduled: number; worked: number; late: number; remaining: number; extra: number; extraPending: number; approval: string | null; balance: number; lop: number; lopDays: number; visit: number; leaveDays: number; inShift: number; afterShift: number; corrected: boolean; recordId: string | null;
+  scheduled: number; worked: number; late: number; remaining: number; extra: number; extraPending: number; approval: string | null; balance: number; lop: number; lopDays: number; visit: number; leaveDays: number; inShift: number; afterShift: number; beforeShift: number; corrected: boolean; recordId: string | null;
 }
 const WORKED = ['PRESENT', 'LATE', 'HALF_DAY', 'WFH'];
 
@@ -26,14 +26,14 @@ export function ledgerDay(i: DayInput): LedgerDay {
   const r = i.rec, part = leavePart(i), day = forDay(i.rules, i);
   const o: LedgerDay = {
     date: i.date, kind: i.kind, status: '', state: 'NONE', leaveHalf: r?.leaveHalf ?? i.leaveHalf ?? null, checkIn: r?.checkIn ?? null, checkOut: r?.checkOut ?? null,
-    scheduled: 0, worked: 0, late: 0, remaining: 0, extra: 0, extraPending: 0, approval: null, balance: 0, lop: 0, lopDays: 0, visit: r?.visitMinutes || 0, leaveDays: part, inShift: 0, afterShift: 0, corrected: !!r?.statusOverride, recordId: r?.id ?? null,
+    scheduled: 0, worked: 0, late: 0, remaining: 0, extra: 0, extraPending: 0, approval: null, balance: 0, lop: 0, lopDays: 0, visit: r?.visitMinutes || 0, leaveDays: part, inShift: 0, afterShift: 0, beforeShift: 0, corrected: !!r?.statusOverride, recordId: r?.id ?? null,
   };
   const done = (status: string) => { o.status = status; o.state = 'DONE'; return o; };
 
   if (r && (r.checkIn || (r.workMinutes > 0 && WORKED.includes(r.status)))) {
     o.status = r.status;
     o.worked = r.workMinutes;
-    o.afterShift = Math.min(o.worked, i.afterShift || 0); o.inShift = o.worked - o.afterShift; // both add up to worked
+    o.afterShift = Math.min(o.worked, i.afterShift || 0); o.beforeShift = Math.min(o.worked - o.afterShift, i.beforeShift || 0); o.inShift = o.worked - o.afterShift - o.beforeShift; // the three add up to worked
     o.late = r.arrivalLateMin ?? r.lateMinutes;
     if (r.checkIn && !r.checkOut) { o.state = i.date < i.today ? 'INCOMPLETE' : 'OPEN'; return o; }
     if (i.uncertain && !r.statusOverride) { o.state = 'INCOMPLETE'; return o; }
@@ -74,7 +74,7 @@ export function ledgerDay(i: DayInput): LedgerDay {
 }
 
 export function ledgerTotals(days: LedgerDay[]) {
-  const t = { present: 0, halfDays: 0, absent: 0, lateDays: 0, leaveDays: 0, incomplete: 0, open: 0, scheduled: 0, worked: 0, late: 0, remaining: 0, extra: 0, extraPending: 0, balance: 0, lop: 0, lopDays: 0, visit: 0, inShift: 0, afterShift: 0 };
+  const t = { present: 0, halfDays: 0, absent: 0, lateDays: 0, leaveDays: 0, incomplete: 0, open: 0, scheduled: 0, worked: 0, late: 0, remaining: 0, extra: 0, extraPending: 0, balance: 0, lop: 0, lopDays: 0, visit: 0, inShift: 0, afterShift: 0, beforeShift: 0 };
   for (const d of days) {
     if (d.state === 'INCOMPLETE') t.incomplete++;
     if (d.state === 'OPEN') t.open++;
@@ -84,7 +84,7 @@ export function ledgerTotals(days: LedgerDay[]) {
     if (d.status === 'HALF_DAY') t.halfDays++;
     if (d.status === 'LATE') t.lateDays++;
     if (d.status === 'ABSENT') t.absent += 1 - d.leaveDays;
-    for (const k of ['scheduled', 'worked', 'late', 'remaining', 'extra', 'extraPending', 'balance', 'lop', 'lopDays', 'visit', 'inShift', 'afterShift'] as const) t[k] += d[k];
+    for (const k of ['scheduled', 'worked', 'late', 'remaining', 'extra', 'extraPending', 'balance', 'lop', 'lopDays', 'visit', 'inShift', 'afterShift', 'beforeShift'] as const) t[k] += d[k];
   }
   return t;
 }

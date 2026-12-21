@@ -45,10 +45,9 @@ assert.equal(D(m)[5].accrued, 0); assert.equal(yearTotals(m, 12).entitled, 7);
 m = computeMonths({ ...DEFAULT_POLICY, yearly: 20 }, 1, used({}));
 assert.equal(D(m)[0].accrued, 1.67); assert.equal(yearTotals(m, 12).entitled, 20);
 
-// Over-use (e.g. 3 days in Jan under an old policy) comes off the next months.
+// Over-use in January (old data) stays January's: February and March have their own credit again.
 m = computeMonths(DEFAULT_POLICY, 1, used({ 1: 3 }));
-assert.equal(D(m)[0].remaining, 0); assert.equal(D(m)[1].usable, 0); assert.equal(D(m)[2].usable, 0.5);
-assert.equal(yearTotals(m, 12).remainingThisMonth, 11); assert.equal(yearTotals(m, 12).remainingYear, 11);
+assert.equal(D(m)[0].remaining, 0); assert.equal(D(m)[1].usable, 1.17); assert.equal(D(m)[2].usable, 2.33);
 
 // The real request split: a day is paid if that month still has 1 day left, otherwise loss of pay.
 function split(p: any, asks: Record<number, number>) {
@@ -88,20 +87,11 @@ assert.equal(D(raw(DEFAULT_POLICY, 1, used({})))[0].carriedIn, 0);
   assert.equal(yearTotals(raw(DEFAULT_POLICY, 1, used({}), [], [], [], adj), 12).entitled, 15);
 }
 
-// Negative balance allowed: 3 days in January with 1.17 built up -> -1.83, recovered by later credits.
+// Days beyond a month's balance do not come off later months: the next month starts again from its own credit.
 {
-  const NEG = { ...DEFAULT_POLICY, allowNegative: true };
-  const mn = D(raw(NEG, 1, used({ 1: 3 })));
-  assert.equal(mn[0].remaining, -1.83); assert.equal(mn[1].carriedIn, -1.83); assert.equal(mn[1].remaining, -0.67); assert.equal(mn[2].remaining, 0.5);
-  assert.equal(yearTotals(raw(NEG, 1, used({ 1: 3 })), 1, true).remainingYear, 11); // year view: 14 - 3
-  // The spec example: opening 1 + credit 1 - used 3 = -1.
-  const m1 = D(raw({ ...NEG, yearly: 12 }, 1, used({ 2: 3 })));
-  assert.equal(m1[1].remaining, -1); assert.equal(m1[2].remaining, 0);
-  // Not allowed (default): never shown below 0.
-  assert.equal(D(raw(DEFAULT_POLICY, 1, used({ 1: 3 })))[0].remaining, 0);
-  // Carry limit 2: Jan 1.17 carried, Feb 2.33 -> only 2 carried, 0.33 lapses.
-  const mc = D(raw({ ...DEFAULT_POLICY, carryLimit: 2 }, 1, used({})));
-  assert.equal(mc[1].carriedOut, 2); assert.equal(mc[1].lapsed, 0.33);
+  const mn = D(raw(DEFAULT_POLICY, 1, used({ 1: 3 })));
+  assert.deepEqual([mn[0].remaining, mn[1].carriedIn, mn[1].remaining], [0, 0, 1.17]);
+  assert.equal(LeaveService.fromRow({ yearly: 14, monthly: null, monthlyLimit: null, carryForward: true, allowNegative: true } as any).allowNegative, false); // old policies too
 }
 
 // Policy cleaning: null monthly = auto, '' limit = no limit, bad values ignored.
@@ -119,20 +109,19 @@ assert.deepEqual(cleanPolicy({ yearly: -2, monthly: 'x' }), {});
     leaveRequest: { count: async () => 0, findMany: async ({ where }: any) => leaves.map(x => x.split('/')).filter(([d]) => at(d) >= where.toDate.gte && at(d) <= where.fromDate.lte).map(([d, half]) => ({ id: d, kind: 'LEAVE', status: 'APPROVED', half: half ?? null, dates: [at(d)], fromDate: at(d), toDate: at(d), lopDates: [], paidDays: 1 })) },
   } as any);
   const jan = async (s: LeaveService) => D(await s.balance('e1', 2027))[0];
-  // December not used: its 1.17 is there in January, 2.33 with January's own.
+  // Every year starts fresh: December's unused 1.17 does not move into January, which has only its own 1.17.
   let j = await jan(svc({}));
-  assert.equal(j.carriedIn, 1.17); assert.equal(j.usable, 2.33);
+  assert.equal(j.carriedIn, 0); assert.equal(j.usable, 1.17);
   const t27 = yearTotals(await svc({}).balance('e1', 2027), 1);
-  assert.deepEqual([t27.opening, t27.entitled, t27.remainingYear], [1.17, 14, 15.17]);
-  // One day taken in December: only the rest moves.
-  assert.equal((await jan(svc({}, ['2026-12-21']))).carriedIn, 0.17);
+  assert.deepEqual([t27.opening, t27.entitled, t27.remainingYear], [0, 14, 14]);
+  // Days used or owed in December do not change the new year either.
+  assert.equal((await jan(svc({}, ['2026-12-21']))).carriedIn, 0); assert.equal((await jan(svc({}, ['2026-12-21', '2026-12-22', '2026-12-23']))).carriedIn, 0);
   // Half a day in December takes 0.5. With 1.17: two half days are paid, a third is loss of pay.
-  assert.equal((await jan(svc({}, ['2026-12-21/FIRST']))).carriedIn, 0.67);
   const hq = await svc({}).split('e1', ['2026-12-21', '2026-12-22', '2026-12-23'], undefined, 0.5);
   assert.deepEqual([hq.paid.length, hq.lop.length], [2, 1]);
   // Joined on 21 March 2027: leave builds up from March, nothing before; joined before the company started: no change.
   const nj = D(await svc({ joinedAt: new Date('2027-03-21T06:30:00Z') }).balance('e1', 2027)); assert.deepEqual([nj[1].accrued, nj[2].accrued, nj[2].carriedIn], [0, 1.17, 0]);
-  assert.equal((await jan(svc({ joinedAt: new Date('2024-01-01') }))).carriedIn, 1.17);
+  assert.equal((await jan(svc({ joinedAt: new Date('2024-01-01') }))).usable, 1.17);
   // Different parts in one request: a full day and an hour of eight (0.125) fit into 1.17; another half day does not.
   const mix: Record<string, number> = { '2026-12-21': 1, '2026-12-22': 0.125, '2026-12-23': 0.5 }, mq = await svc({}).split('e1', Object.keys(mix), undefined, d => mix[d]);
   assert.deepEqual([mq.paid, mq.lop], [['2026-12-21', '2026-12-22'], ['2026-12-23']]);
@@ -140,15 +129,13 @@ assert.deepEqual(cleanPolicy({ yearly: -2, monthly: 'x' }), {});
   const neg = yearTotals(raw(DEFAULT_POLICY, 12, used({ 12: 4 })), 12); assert.deepEqual([neg.balance, neg.remainingYear], [-2.83, 0]);
   // Four days taken with 1.17 built up: nothing moves, and the new year does not start below zero.
   assert.equal((await jan(svc({}, [], [{ year: 2026, month: 12, kind: 'TAKEN', days: 4 }]))).carriedIn, 0);
-  // Carry forward off: nothing moves. Carry limit 1: only 1 moves.
-  assert.equal((await jan(svc({ carryForward: false }))).carriedIn, 0);
-  assert.equal((await jan(svc({ carryLimit: 1 }))).carriedIn, 1);
-  // And on into 2028: 1.17 + 14.
-  assert.equal(D(await svc({}).balance('e1', 2028))[0].carriedIn, 15.17);
-  // Two days in January are paid thanks to December; a third is loss of pay.
+  // Carry forward off or a carry limit: also nothing moves into a new year, and 2028 starts fresh too.
+  assert.equal((await jan(svc({ carryForward: false }))).carriedIn, 0); assert.equal((await jan(svc({ carryLimit: 1 }))).carriedIn, 0);
+  assert.equal(D(await svc({}).balance('e1', 2028))[0].carriedIn, 0);
+  // In January only January's 1.17: one day is paid, the second and third are loss of pay.
   let q = await svc({}).split('e1', ['2027-01-04', '2027-01-05', '2027-01-06']);
-  assert.deepEqual([q.paid.length, q.lop.length], [2, 1]);
-  // One request over New Year: the December day is not counted again in January.
+  assert.deepEqual([q.paid.length, q.lop.length], [1, 2]);
+  // One request over New Year: December's day from December, January's from January.
   q = await svc({}).split('e1', ['2026-12-31', '2027-01-04', '2027-01-05']);
   assert.deepEqual([q.paid, q.lop], [['2026-12-31', '2027-01-04'], ['2027-01-05']]);
   console.log('leave balance: all checks passed');

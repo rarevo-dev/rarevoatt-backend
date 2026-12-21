@@ -247,6 +247,11 @@ const kinds = (x: any) => x.S.flags.map((f: any) => f.kind).sort();
   // At the office already, only not confirmed: not checked in by the visit.
   x = setup({ rec: null, visits: [['10:00', '12:00']] }); x.S.p = { id: 'p1', stage: 'ARRIVED', arrivedAt: t('09:50') }; assert.equal(await x.svc.startVisits(t('10:04')), 0);
 
+  // Came early at 09:30 and stayed until 19:00: 30 min before the shift, 8 h in it, 1 h after it, all of that day only.
+  x = setup({ rec: { checkIn: t('09:30'), events: [{ id: 'c', type: 'CHECK_IN', at: t('09:30'), source: 'app' }] } }); await x.go('19:00', FAR);
+  const early: any = await x.svc.dayNumbers(x.S.r, t('23:00')); assert.deepEqual([early.workMinutes, early.beforeShift, early.inShift, early.afterShift], [570, 30, 480, 60]);
+  x = setup(); await x.go('18:00', FAR); const onTime: any = await x.svc.dayNumbers(x.S.r, t('23:00')); assert.deepEqual([onTime.beforeShift, onTime.inShift], [0, 480]);
+
   // Came late (10:30), a break by button, and out of the office: each has its own colour. Late stays late also on a short day.
   x = setup({ rec: { checkIn: t('10:30'), lateMinutes: 30 } });
   x.S.r.events = [{ id: 'c', type: 'CHECK_IN', at: t('10:30'), source: 'app' }, { id: 'b1', type: 'BREAK_START', at: t('13:00'), source: 'app' }, { id: 'b2', type: 'BREAK_END', at: t('13:30'), source: 'app' }];

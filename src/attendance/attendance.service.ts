@@ -12,7 +12,7 @@ import { normBssid, wifiMatch } from '../common/wifi';
 import { LeaveService } from '../leave/leave.service';
 import { audit } from '../common/audit';
 import { breaksOf, confidenceOf, dayParts, liveStatus, resolveDetection, sessionsOf } from './detection';
-import { afterShiftOf, computeDay, forDay, leavePart, leaveSpan, loadRules, overFullDay, Rules, workingSpan, mergeRanges } from './rules';
+import { afterShiftOf, beforeShiftOf, computeDay, forDay, leavePart, leaveSpan, loadRules, overFullDay, Rules, workingSpan, mergeRanges } from './rules';
 
 /** 80 -> "1h 20m", 45 -> "45 min" */
 const hmText = (m: number) => (m < 60 ? `${m} min` : `${Math.floor(m / 60)}h${m % 60 ? ` ${m % 60}m` : ''}`);
@@ -190,7 +190,7 @@ export class AttendanceService implements OnApplicationBootstrap {
    * so reports count them again up to now. Only the current working day: an old day without check-out is not guessed.
    */
   async liveDays(recs: { id: string; employeeId: string; date: Date; checkIn: Date | null; checkOut: Date | null; needMinutes?: number | null }[], now = new Date()) {
-    const out = new Map<string, { workMinutes: number; breakMinutes: number; visitMinutes: number; extraMinutes: number; afterShift: number }>();
+    const out = new Map<string, { workMinutes: number; breakMinutes: number; visitMinutes: number; extraMinutes: number; afterShift: number; beforeShift: number }>();
     const near = recs.filter(r => r.checkIn && +r.date >= +now - 2 * 864e5);
     await Promise.all(near.map(async r => {
       const events = await this.prisma.attendanceEvent.findMany({ where: { recordId: r.id }, orderBy: { at: 'asc' }, select: { type: true, at: true, source: true, method: true } });
@@ -198,7 +198,7 @@ export class AttendanceService implements OnApplicationBootstrap {
       const e = await this.employee(r.employeeId);
       if (workDay(now, e.office?.timezone || 'Asia/Kolkata', e.shift).date !== r.date.toISOString().slice(0, 10)) return;
       const d = await this.dayNumbers({ ...r, events }, now);
-      if (d) out.set(r.id, { workMinutes: d.workMinutes, breakMinutes: d.breakMinutes, visitMinutes: d.visitMinutes, extraMinutes: d.extraMinutes, afterShift: d.afterShift });
+      if (d) out.set(r.id, { workMinutes: d.workMinutes, breakMinutes: d.breakMinutes, visitMinutes: d.visitMinutes, extraMinutes: d.extraMinutes, afterShift: d.afterShift, beforeShift: d.beforeShift });
     }));
     return out;
   }
@@ -238,7 +238,8 @@ export class AttendanceService implements OnApplicationBootstrap {
     const d = computeDay(events, rec.checkIn, rec.checkIn ? rec.checkOut || now : null, visits, { ...forDay(rules, { needMinutes: need }), coverLate: rules.lateCoverEvening }, manual, now);
     const e = await this.employee(rec.employeeId), end = zonedTime(rec.date.toISOString().slice(0, 10), shiftTimes(e.shift).end, e.office?.timezone || 'Asia/Kolkata');
     const afterShift = afterShiftOf({ ...rec, workMinutes: d.workMinutes, needMinutes: need }, events, visits, manual, rules, end, now);
-    return { ...d, afterShift, inShift: d.workMinutes - afterShift };
+    const beforeShift = Math.min(d.workMinutes - afterShift, beforeShiftOf({ ...rec, workMinutes: d.workMinutes, needMinutes: need }, events, visits, manual, rules, zonedTime(rec.date.toISOString().slice(0, 10), shiftTimes(e.shift).start, e.office?.timezone || 'Asia/Kolkata'), now));
+    return { ...d, afterShift, beforeShift, inShift: d.workMinutes - afterShift - beforeShift };
   }
 
   /**

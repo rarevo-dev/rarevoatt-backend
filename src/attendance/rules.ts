@@ -244,6 +244,17 @@ export type DayNumbers = ReturnType<typeof computeDay>;
  * worked time. The day is counted again as if it stopped at the shift end (same breaks, trips and visits).
  * A weekly off or holiday has no shift: all of it is outside the shift.
  */
+/**
+ * How many of a day's worked minutes were before the shift start (came early). Counted as if the day stopped at the
+ * shift start. A weekly off or holiday has no shift: 0 here, all of it counts as after the shift.
+ */
+export function beforeShiftOf(r: { checkIn: Date | null; checkOut: Date | null; workMinutes: number; needMinutes?: number | null }, events: DayEvent[], visits: { fromAt: Date; toAt: Date }[], manual: { fromAt: Date; toAt: Date }[], rules: DayRules, shiftStart: Date, now?: Date) {
+  if (!(r.workMinutes > 0) || r.needMinutes === 0 || !r.checkIn || +r.checkIn >= +shiftStart) return 0;
+  const end = r.checkOut || now || new Date(), cut = +end < +shiftStart ? end : shiftStart;
+  const evs = events.filter(e => +e.at < +cut && !e.type.startsWith('EXTRA')), man = manual.filter(m => +m.fromAt < +cut).map(m => ({ fromAt: m.fromAt, toAt: +m.toAt > +cut ? cut : m.toAt }));
+  return Math.min(r.workMinutes, computeDay(evs, r.checkIn, cut, visits, rules, man, cut).workMinutes);
+}
+
 export function afterShiftOf(r: { checkIn: Date | null; checkOut: Date | null; workMinutes: number; needMinutes?: number | null }, events: DayEvent[], visits: { fromAt: Date; toAt: Date }[], manual: { fromAt: Date; toAt: Date }[], rules: DayRules, shiftEnd: Date, now?: Date) {
   if (!(r.workMinutes > 0)) return 0;
   if (r.needMinutes === 0) return r.workMinutes;

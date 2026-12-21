@@ -4,7 +4,7 @@ import { localParts, shiftTimes, zonedTime } from '../common/time';
 import { LeaveService, requestDates } from '../leave/leave.service';
 import { DayKind, ledgerDay, ledgerTotals } from './ledger';
 import { sessionsOf, visitsOfDay } from './detection';
-import { afterShiftOf, companyRules, resolveRules } from './rules';
+import { afterShiftOf, beforeShiftOf, companyRules, resolveRules } from './rules';
 
 const iso = (d: Date) => d.toISOString().slice(0, 10);
 
@@ -67,7 +67,7 @@ export class MonthService {
         const d = new Date(+from + n * 864e5), date = iso(d), l = onLeave.get(date), lop = !!l?.lopDates.some(x => iso(x) === date);
         const kind: DayKind = hol.has(date) ? 'HOLIDAY' : (e.shift?.weeklyOffDays ?? [0]).includes(d.getUTCDay()) ? 'OFF' : l && !l.half ? (l.kind === 'WFH' ? 'WFH' : 'LEAVE') : 'WORKDAY';
         const r = rec.get(date), end = zonedTime(date, shiftEnd, tz), went = trips.filter(v => iso(v.date) === date);
-        const x = ledgerDay({ afterShift: r ? afterShiftOf(r, r.events, went, r.adjustments ?? [], rules, end) : 0, date, today, startedOn, kind, leaveLop: lop, leaveHalf: kind === 'WORKDAY' ? l?.half : null, leaveWeight: l?.weight, halfLop: lop, rec: r ?? null, uncertain: uncertain.has(date), rules, lopFromShortage: lopSetting !== false });
+        const x = ledgerDay({ afterShift: r ? afterShiftOf(r, r.events, went, r.adjustments ?? [], rules, end) : 0, beforeShift: r ? beforeShiftOf(r, r.events, went, r.adjustments ?? [], rules, zonedTime(date, shiftTimes(e.shift).start, tz)) : 0, date, today, startedOn, kind, leaveLop: lop, leaveHalf: kind === 'WORKDAY' ? l?.half : null, leaveWeight: l?.weight, halfLop: lop, rec: r ?? null, uncertain: uncertain.has(date), rules, lopFromShortage: lopSetting !== false });
         // When they came and left, trip by trip (only where single days are shown).
         const grace = e.shift?.exitDelayMinutes ?? 15, stays = r?.checkIn && (withSessions || went.length) ? sessionsOf(r, r.events, r.needMinutes === 0 ? null : end, grace, now, went) : [];
         const sessions = withSessions && r?.checkIn ? stays.map(s => ({ type: s.type, in: s.in, out: s.out, minutes: s.minutes })) : undefined;

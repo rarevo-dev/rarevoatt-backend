@@ -9,7 +9,7 @@ const req = (from: string, to: string, dates: string[] = [], kind = 'LEAVE') => 
 /** Days that show as leave, worked out the way the admin panel and the mobile app do (fromDate–toDate). */
 async function shown(month: string, leaves: any[]) {
   const none = { findMany: async () => [] };
-  const prisma: any = { employee: { findUnique: async () => null }, setting: none, attendanceRecord: none, holiday: none, companyEvent: none, leaveRequest: { findMany: async () => leaves } };
+  const prisma: any = { employee: { findUnique: async () => null }, setting: none, attendanceRecord: none, holiday: none, companyEvent: none, attendanceException: none, leaveRequest: { findMany: async () => leaves } };
   const res = JSON.parse(JSON.stringify(await calendarFor(prisma, 'e1', month)));
   const out: number[] = [];
   for (let n = 1; n <= 31; n++) {
@@ -32,7 +32,7 @@ async function shown(month: string, leaves: any[]) {
   // Work from home on a day between two leave days.
   assert.deepEqual(await shown('2026-12', [req('2026-12-19', '2026-12-29', ['2026-12-19', '2026-12-29']), req('2026-12-23', '2026-12-23', ['2026-12-23'], 'WFH')]), [19, 23, 29]);
   // Month table of all employees: the same chosen days, per employee.
-  const db: any = { setting: { findMany: async () => [] }, holiday: { findMany: async () => [] }, employee: { findMany: async () => ['e1', 'e2'].map(id => ({ id, name: id, joinedAt: new Date('2026-12-01'), records: id === 'e2' ? [{ status: 'LATE', checkIn: new Date(), checkOut: new Date(), workMinutes: 452, lateMinutes: 42 }] : [] })) }, leaveRequest: { findMany: async () => [{ ...req('2026-12-19', '2026-12-29', ['2026-12-19', '2026-12-23', '2026-12-29']), employeeId: 'e1' }] } };
+  const db: any = { setting: { findMany: async () => [] }, attendanceException: { findMany: async () => [] }, holiday: { findMany: async () => [] }, employee: { findMany: async () => ['e1', 'e2'].map(id => ({ id, name: id, joinedAt: new Date('2026-12-01'), records: id === 'e2' ? [{ status: 'LATE', checkIn: new Date(), checkOut: new Date(), workMinutes: 452, lateMinutes: 42 }] : [] })) }, leaveRequest: { findMany: async () => [{ ...req('2026-12-19', '2026-12-29', ['2026-12-19', '2026-12-23', '2026-12-29']), employeeId: 'e1' }] } };
   const grid = await new AttendanceController(null as any, db).range({ kind: 'admin' } as any, '2026-12-01', '2026-12-31');
   assert.deepEqual(grid.employees.map(e => e.leaveDates), [['2026-12-19', '2026-12-23', '2026-12-29'], []]);
   assert.equal(grid.employees[1].records[0].lateRemaining, 28); // late 42 min, 14 of them made up
