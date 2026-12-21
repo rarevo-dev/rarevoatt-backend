@@ -9,6 +9,14 @@ import { dateOnly, localParts } from '../common/time';
 
 const TZ = 'Asia/Kolkata';
 const KINDS = ['CELEBRATION', 'EVENT', 'ANNOUNCEMENT'];
+export const EFFECTS = ['CONFETTI', 'FLOWERS', 'SNOW', 'BALLOONS', 'FIREWORKS', 'HEARTS', 'NONE'];
+/** Emoji (a few characters) and animation of a greeting; empty = chosen by the app. */
+export function greetingLook(b: any) {
+  const d: any = {};
+  if (b?.emoji !== undefined) d.emoji = String(b.emoji || '').trim().slice(0, 16) || null;
+  if (b?.effect !== undefined) { if (b.effect && !EFFECTS.includes(b.effect)) throw new BadRequestException('Unknown animation'); d.effect = b.effect || null; }
+  return d;
+}
 const ICS = 'https://calendar.google.com/calendar/ical/en.indian%23holiday%40group.v.calendar.google.com/public/basic.ics';
 
 type Official = { date: string; name: string; type: 'Public holiday' | 'Observance' };
@@ -40,6 +48,7 @@ function clean(b: any, partial = false) {
   if (!partial || b.date !== undefined) { if (!/^\d{4}-\d{2}-\d{2}$/.test(String(b.date))) throw new BadRequestException('Choose the date'); d.date = dateOnly(b.date); }
   if (b.kind !== undefined) { if (!KINDS.includes(b.kind)) throw new BadRequestException('Unknown kind'); d.kind = b.kind; }
   if (b.popup !== undefined) d.popup = !!b.popup;
+  Object.assign(d, greetingLook(b));
   if (b.remindAt !== undefined) {
     if (b.remindAt === null || b.remindAt === '') d.remindAt = null;
     else { const t = new Date(b.remindAt); if (isNaN(+t)) throw new BadRequestException('Invalid reminder time'); d.remindAt = t; }
@@ -76,7 +85,7 @@ export class EventsController {
 
   /** App: what is on today (holiday / events for the greeting pop-up) and what is coming up. */
   @Kind('employee') @Get('feed')
-  async feed() {
+  async feed(@User() u: Principal) {
     const today = dateOnly(localParts(new Date(), TZ).date);
     const until = new Date(+today + 60 * 86400e3);
     const [holToday, evToday, upcoming, nextHolidays] = await Promise.all([
@@ -85,7 +94,10 @@ export class EventsController {
       this.prisma.companyEvent.findMany({ where: { date: { gt: today, lte: until } }, orderBy: { date: 'asc' }, take: 10 }),
       this.prisma.holiday.findMany({ where: { date: { gt: today, lte: until } }, orderBy: { date: 'asc' }, take: 5 }),
     ]);
-    return { date: localParts(new Date(), TZ).date, holiday: holToday, events: evToday, upcoming, holidays: nextHolidays };
+    // Their own birthday today (day and month).
+    const me = await this.prisma.employee.findUnique({ where: { id: u.id }, select: { name: true, birthDate: true } });
+    const b = me?.birthDate, birthday = b && b.getUTCMonth() === today.getUTCMonth() && b.getUTCDate() === today.getUTCDate() ? { name: me!.name.split(' ')[0] } : null;
+    return { date: localParts(new Date(), TZ).date, holiday: holToday, events: evToday, upcoming, holidays: nextHolidays, birthday };
   }
 
   @Kind('admin') @Get()

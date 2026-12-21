@@ -9,7 +9,7 @@ import { LeaveService, cleanPolicy, dayWeight, partName, r2, requestDates } from
 import { dateOnly, hm, shiftTimes } from '../common/time';
 import { randomUUID } from 'crypto';
 import { AttendanceService } from '../attendance/attendance.service';
-import { officialHolidays } from '../events/events.controller';
+import { greetingLook, officialHolidays } from '../events/events.controller';
 
 const KINDS = ['LEAVE', 'EXTRA', 'WFH'] as const;
 type ReqKind = typeof KINDS[number];
@@ -72,7 +72,7 @@ export class LeaveController {
   async savePolicy(@User() u: Principal, @Body() b: any) {
     const p = { ...(await this.leave.globalPolicy()), ...cleanPolicy(b) };
     await this.prisma.setting.upsert({ where: { key: 'leavePolicy' }, create: { key: 'leavePolicy', value: p as any }, update: { value: p as any } });
-    await this.prisma.leavePolicy.update({ where: { id: (await this.leave.defaultPolicyRow()).id }, data: p });
+    await this.prisma.leavePolicy.update({ where: { id: (await this.leave.defaultPolicyRow()).id }, data: { ...p, monthCredits: p.monthCredits ?? [] } });
     if (typeof b?.absentUsesLeave === 'boolean') await this.prisma.setting.upsert({ where: { key: 'absentUsesLeave' }, create: { key: 'absentUsesLeave', value: b.absentUsesLeave }, update: { value: b.absentUsesLeave } });
     await audit(this.prisma, u, 'leave.policy_update', undefined, b);
     return this.policy();
@@ -93,6 +93,7 @@ export class LeaveController {
 
   private policyData(b: any, partial: boolean) {
     const data: any = { ...cleanPolicy(b) };
+    if ('monthCredits' in data) data.monthCredits = data.monthCredits ?? []; // the database keeps an empty list for "same every month"
     if (typeof b?.name === 'string') {
       const name = b.name.trim();
       if (!name || name.length > 60) throw new BadRequestException('Give the policy a name (up to 60 characters)');
@@ -550,15 +551,15 @@ export class LeaveController {
   }
   /** Add many holidays at once (picked from the official list or several dates). Dates already set are skipped. */
   @Kind('admin') @Post('holidays/bulk')
-  async addHolidays(@Body() b: { items: { name: string; date: string }[] }) {
+  async addHolidays(@Body() b: { items: { name: string; date: string; emoji?: string; effect?: string }[] }) {
     const items = (Array.isArray(b?.items) ? b.items : []).filter(i => i && String(i.name || '').trim() && /^\d{4}-\d{2}-\d{2}$/.test(String(i.date)));
     if (!items.length) throw new BadRequestException('Choose at least one holiday');
-    const r = await this.prisma.holiday.createMany({ data: items.slice(0, 100).map(i => ({ name: String(i.name).trim().slice(0, 120), date: dateOnly(i.date) })), skipDuplicates: true });
+    const r = await this.prisma.holiday.createMany({ data: items.slice(0, 100).map(i => ({ name: String(i.name).trim().slice(0, 120), date: dateOnly(i.date), ...greetingLook(i) })), skipDuplicates: true });
     return { added: r.count, skipped: items.length - r.count };
   }
-  @Kind('admin') @Post('holidays') addHoliday(@Body() b: { name: string; date: string }) { return this.prisma.holiday.create({ data: { name: b.name, date: dateOnly(b.date) } }); }
-  @Kind('admin') @Patch('holidays/:id') editHoliday(@Body() b: { name?: string; date?: string }, @Param('id') id: string) {
-    return this.prisma.holiday.update({ where: { id }, data: { ...(b.name ? { name: b.name } : {}), ...(b.date ? { date: dateOnly(b.date) } : {}) } });
+  @Kind('admin') @Post('holidays') addHoliday(@Body() b: { name: string; date: string; emoji?: string; effect?: string }) { return this.prisma.holiday.create({ data: { name: b.name, date: dateOnly(b.date), ...greetingLook(b) } }); }
+  @Kind('admin') @Patch('holidays/:id') editHoliday(@Body() b: { name?: string; date?: string; emoji?: string; effect?: string }, @Param('id') id: string) {
+    return this.prisma.holiday.update({ where: { id }, data: { ...(b.name ? { name: b.name } : {}), ...(b.date ? { date: dateOnly(b.date) } : {}), ...greetingLook(b) } });
   }
   @Kind('admin') @Delete('holidays/:id') delHoliday(@Param('id') id: string) { return this.prisma.holiday.delete({ where: { id } }); }
 }

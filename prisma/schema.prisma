@@ -149,6 +149,7 @@ model Employee {
   /// Special access: check in / out from anywhere (no office area or WiFi), with fingerprint / face / selfie.
   anywhereAccess   Boolean               @default(false)
   joinedAt         DateTime              @default(now())
+  birthDate        DateTime?             @db.Date // birthday greeting in the app
   createdAt        DateTime              @default(now())
 }
 
@@ -408,6 +409,7 @@ model LeavePolicy {
   carryForward  Boolean    @default(true) // unused days move to the next month (the year still resets in January)
   carryLimit    Float? // most days carried into the next month; null = no limit (the rest lapses)
   allowNegative Boolean    @default(false) // leave beyond the balance is paid and the balance goes below 0 (recovered by later credits)
+  monthCredits  Float[]    @default([]) // days added in Jan..Dec, chosen by the admin (12 values); empty = `monthly` every month
   maxNegative   Float? // lowest balance allowed, e.g. 3 = down to -3; null = no limit. Beyond it: loss of pay
   isDefault     Boolean    @default(false)
   createdAt     DateTime   @default(now())
@@ -473,9 +475,11 @@ model LeaveAdjustment {
 }
 
 model Holiday {
-  id   String   @id @default(uuid())
-  name String
-  date DateTime @unique @db.Date
+  id     String   @id @default(uuid())
+  name   String
+  date   DateTime @unique @db.Date
+  emoji  String? // greeting card; null = chosen from the name (Christmas 🎄, Diwali 🪔 ...)
+  effect String? // see CompanyEvent.effect
 }
 
 model Notification {
@@ -651,6 +655,8 @@ model CompanyEvent {
   date       DateTime  @db.Date
   kind       String    @default("CELEBRATION") // CELEBRATION | EVENT | ANNOUNCEMENT
   popup      Boolean   @default(true) // greeting pop-up when the app opens that day
+  emoji      String? // shown big on the greeting card; null = by kind
+  effect     String? // animation: CONFETTI | FLOWERS | SNOW | BALLOONS | FIREWORKS | HEARTS | NONE; null = by kind
   remindAt   DateTime?
   remindSent Boolean   @default(false)
   createdAt  DateTime  @default(now())

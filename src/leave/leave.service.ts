@@ -31,7 +31,7 @@ export function calendarLeaves<T extends { dates?: Date[] | null; fromDate: Date
  * The leave pool. `monthly` null = yearly / 12 (divided automatically); a number = that much is added each month
  * until the yearly total is reached. `monthlyLimit` null = no limit.
  */
-export interface LeavePolicy { yearly: number; monthly: number | null; monthlyLimit: number | null; carryForward: boolean; carryLimit?: number | null; allowNegative?: boolean; maxNegative?: number | null }
+export interface LeavePolicy { yearly: number; monthly: number | null; monthlyLimit: number | null; carryForward: boolean; carryLimit?: number | null; allowNegative?: boolean; maxNegative?: number | null; monthCredits?: number[] | null }
 export type LeavePolicyOverride = Partial<LeavePolicy>;
 export const DEFAULT_POLICY: LeavePolicy = { yearly: 14, monthly: null, monthlyLimit: null, carryForward: true, carryLimit: null, allowNegative: false, maxNegative: null };
 
@@ -45,6 +45,12 @@ export function cleanPolicy(b: any): LeavePolicyOverride {
   if ('monthlyLimit' in b && num(b.monthlyLimit) !== undefined) out.monthlyLimit = num(b.monthlyLimit) === null ? null : Math.min(31, num(b.monthlyLimit)!);
   if ('carryForward' in b && typeof b.carryForward === 'boolean') out.carryForward = b.carryForward;
   if ('carryLimit' in b && num(b.carryLimit) !== undefined) out.carryLimit = num(b.carryLimit) === null ? null : Math.min(366, num(b.carryLimit)!);
+  // Days for each month (Jan..Dec), set by the admin; the year's total is their sum. Empty or null = same every month.
+  if ('monthCredits' in b) {
+    const m = b.monthCredits;
+    if (m === null || (Array.isArray(m) && !m.length)) out.monthCredits = null;
+    else if (Array.isArray(m) && m.length === 12 && m.every((x: any) => num(x) != null)) { out.monthCredits = m.map((x: any) => Math.min(31, Math.round(num(x)! * 100) / 100)); out.yearly = Math.round(out.monthCredits.reduce((a, x) => a + x, 0) * 100) / 100; }
+  }
   if ('maxNegative' in b && num(b.maxNegative) !== undefined) out.maxNegative = num(b.maxNegative) === null ? null : Math.min(366, num(b.maxNegative)!);
   return out;
 }
@@ -64,7 +70,7 @@ export function computeMonths(p: LeavePolicy, startMonth: number, used: number[]
   for (let m = 1; m <= 12; m++) {
     let accrued = 0;
     if (m >= startMonth) {
-      accrued = Math.max(0, Math.min(monthly, p.yearly - accruedSoFar));
+      accrued = p.monthCredits?.length === 12 ? p.monthCredits[m - 1] : Math.max(0, Math.min(monthly, p.yearly - accruedSoFar)); // the admin's own plan for each month, or the same every month
       if (accrued < 1e-9) accrued = 0;
     }
     accruedSoFar += accrued;
@@ -112,9 +118,9 @@ export class LeaveService {
   }
 
   /** Values of a policy row as a LeavePolicy. */
-  static fromRow(r: { yearly: number; monthly: number | null; monthlyLimit: number | null; carryForward: boolean; carryLimit?: number | null; allowNegative?: boolean; maxNegative?: number | null }): LeavePolicy {
+  static fromRow(r: { yearly: number; monthly: number | null; monthlyLimit: number | null; carryForward: boolean; carryLimit?: number | null; allowNegative?: boolean; maxNegative?: number | null; monthCredits?: number[] | null }): LeavePolicy {
     // Leave beyond the balance is always loss of pay of that month: a policy can not lend days any more.
-    return { yearly: r.yearly, monthly: r.monthly, monthlyLimit: r.monthlyLimit, carryForward: r.carryForward, carryLimit: r.carryLimit ?? null, allowNegative: false, maxNegative: r.maxNegative ?? null };
+    return { yearly: r.yearly, monthly: r.monthly, monthlyLimit: r.monthlyLimit, carryForward: r.carryForward, carryLimit: r.carryLimit ?? null, allowNegative: false, maxNegative: r.maxNegative ?? null, monthCredits: r.monthCredits?.length === 12 ? r.monthCredits : null };
   }
 
   /** The default named policy; created on first use from the old single company policy (Setting "leavePolicy"). */
@@ -124,7 +130,7 @@ export class LeaveService {
     const old = { ...DEFAULT_POLICY, ...cleanPolicy(await this.setting<any>('leavePolicy', {})) };
     const any = await this.prisma.leavePolicy.findFirst({ orderBy: { createdAt: 'asc' } });
     if (any) return this.prisma.leavePolicy.update({ where: { id: any.id }, data: { isDefault: true } });
-    return this.prisma.leavePolicy.upsert({ where: { name: 'Company policy' }, create: { name: 'Company policy', isDefault: true, ...old }, update: { isDefault: true } });
+    return this.prisma.leavePolicy.upsert({ where: { name: 'Company policy' }, create: { name: 'Company policy', isDefault: true, ...old, monthCredits: old.monthCredits ?? [] }, update: { isDefault: true } });
   }
 
   /** The default policy's values. */

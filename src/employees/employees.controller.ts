@@ -12,6 +12,13 @@ const joined = (b: any) => {
   if (!/^20\d{2}-\d{2}-\d{2}$/.test(b.joinedOn) || isNaN(+d) || +d > Date.now() + 366 * 864e5) throw new BadRequestException('Choose the joining date');
   return { joinedAt: d };
 };
+/** Birthday ("YYYY-MM-DD", or empty to remove it): greeting in the app on that day. */
+const born = (b: any) => {
+  if (b?.birthDate === undefined) return {};
+  if (b.birthDate === null || b.birthDate === '') return { birthDate: null };
+  if (!/^(19|20)\d{2}-\d{2}-\d{2}$/.test(b.birthDate)) throw new BadRequestException('Choose the date of birth');
+  return { birthDate: new Date(b.birthDate + 'T00:00:00Z') };
+};
 import { cleanRules, lateBalance, leavePart, loadRules, overtimeOf } from '../attendance/rules';
 import { Prisma } from '@prisma/client';
 import { DevicesService } from '../devices/devices.service';
@@ -116,7 +123,7 @@ export class EmployeesController {
     const e = await this.prisma.employee.create({
       data: {
         employeeCode, name: b.name, email: b.email, phone: b.phone, designation: b.designation,
-        departmentId: b.departmentId || null, officeId: b.officeId || null, shiftId: b.shiftId || null, ...joined(b),
+        departmentId: b.departmentId || null, officeId: b.officeId || null, shiftId: b.shiftId || null, ...joined(b), ...born(b),
         credential: { create: { passwordHash: await bcrypt.hash(password, 12), mustChangePassword: true } },
       },
     });
@@ -198,7 +205,7 @@ export class EmployeesController {
   async update(@User() u: Principal, @Param('id') id: string, @Body() b: any) {
     const old = await this.get(u, id);
     const allowed = ['name', 'email', 'phone', 'designation', 'departmentId', 'officeId', 'shiftId', 'active', 'photoUrl', 'anywhereAccess'];
-    const data = { ...Object.fromEntries(Object.entries(b).filter(([k]) => allowed.includes(k))), ...joined(b) };
+    const data = { ...Object.fromEntries(Object.entries(b).filter(([k]) => allowed.includes(k))), ...joined(b), ...born(b) };
     const e = await this.prisma.employee.update({ where: { id }, data });
     // Joining date moved later: absences the system wrote for the days before it were never absences.
     if ((data as any).joinedAt && +e.joinedAt > +old.joinedAt) await this.prisma.attendanceRecord.deleteMany({ where: { employeeId: id, date: { lt: new Date(b.joinedOn + 'T00:00:00Z') }, status: 'ABSENT', checkIn: null, workMinutes: 0, statusOverride: null, adminCreated: false } });

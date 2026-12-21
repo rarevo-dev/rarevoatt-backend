@@ -94,6 +94,17 @@ assert.equal(D(raw(DEFAULT_POLICY, 1, used({})))[0].carriedIn, 0);
   assert.equal(LeaveService.fromRow({ yearly: 14, monthly: null, monthlyLimit: null, carryForward: true, allowNegative: true } as any).allowNegative, false); // old policies too
 }
 
+// The admin's own plan: Jan 1, Feb 2, Mar 1 ... The year's total is their sum, each month gets exactly its days.
+{
+  const plan = [1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2];
+  const c = cleanPolicy({ monthCredits: plan, yearly: 99 }); assert.equal(c.yearly, 14); // the total comes from the months
+  const mp = D(raw({ ...DEFAULT_POLICY, ...c }, 1, used({ 2: 1 })));
+  assert.deepEqual(mp.slice(0, 3).map(x => x.accrued), [1, 2, 1]); assert.deepEqual(mp.slice(0, 3).map(x => x.carriedIn), [0, 1, 2]);
+  assert.equal(yearTotals(raw({ ...DEFAULT_POLICY, ...c }, 1, used({})), 12).entitled, 14);
+  assert.deepEqual(D(raw({ ...DEFAULT_POLICY, ...c }, 3, used({}))).slice(0, 3).map(x => x.accrued), [0, 0, 1]); // joined in March
+  assert.equal(cleanPolicy({ monthCredits: [] }).monthCredits, null); assert.equal(cleanPolicy({ monthCredits: [1, 2] }).monthCredits, undefined); // empty = same every month; not 12 = ignored
+}
+
 // Policy cleaning: null monthly = auto, '' limit = no limit, bad values ignored.
 assert.deepEqual(cleanPolicy({ yearly: '16', monthly: null, monthlyLimit: '', carryForward: false, junk: 1 }), { yearly: 16, monthly: null, monthlyLimit: null, carryForward: false });
 assert.deepEqual(cleanPolicy({ yearly: -2, monthly: 'x' }), {});
